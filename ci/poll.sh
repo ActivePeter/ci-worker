@@ -28,10 +28,17 @@ elif [[ -n "$TARGET_BRANCHES" ]]; then
   work=$(
     for branch in "${targets[@]}"; do
       encoded=$(jq -rn --arg branch "$branch" '$branch | @uri')
-      get "repos/$REPO/branches/$encoded" |
-        jq -er '"\(.commit.sha) branch-\(.name | gsub("[^A-Za-z0-9._-]"; "_"))"' || exit
-      get "repos/$REPO/pulls?state=open&base=$encoded&per_page=100" |
-        jq -r --arg r "$REPO" '.[] | select(.head.repo.full_name==$r) | "\(.head.sha) pr-\(.number)"' || exit
+      if ! head=$(get "repos/$REPO/branches/$encoded" |
+        jq -er 'select(.commit.sha != null and .name != null) | "\(.commit.sha) branch-\(.name | gsub("[^A-Za-z0-9._-]"; "_"))"'); then
+        echo "::warning::skip $REPO branch $branch (head lookup failed)" >&2
+        continue
+      fi
+      if ! pulls=$(get "repos/$REPO/pulls?state=open&base=$encoded&per_page=100" |
+        jq -r --arg r "$REPO" '.[] | select(.head.repo.full_name==$r) | "\(.head.sha) pr-\(.number)"'); then
+        echo "::warning::skip $REPO branch $branch (PR lookup failed)" >&2
+        continue
+      fi
+      printf '%s\n' "$head" "$pulls"
     done
   )
   work=$(printf '%s\n' "$work" | sort -u -k1,1)
