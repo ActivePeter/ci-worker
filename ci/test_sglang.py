@@ -50,12 +50,43 @@ class SGLangBridgeTest(unittest.TestCase):
         stage = {"steps": [step]}
         with patch.dict(sglang.os.environ, {"CI_SGLANG_PARTITION_SIZE": "4"}):
             with patch.object(sglang.os, "execvpe") as execute:
-                sglang.run({"cpu": 21}, sglang.run_step(stage), "cpu-p2")
+                sglang.run({"cpu": 21}, sglang.run_step(stage), "cpu-p2", {"USE_VENV": False})
         _, args, env = execute.call_args.args
         self.assertEqual(args[:2], ["timeout", "21m"])
         self.assertIn("--suite cpu --auto-partition-id 2 --auto-partition-size 4", args[-1])
         self.assertIn("--fork-worker-batch-size 37", args[-1])
         self.assertEqual(env["CONTINUE_ON_ERROR_FLAG"], "")
+        self.assertEqual(env["USE_VENV"], "false")
         step["run"] = "python3 run_suite.py"
         with self.assertRaisesRegex(ValueError, "does not wire --suite"):
             sglang.run_step(stage)
+
+    def test_setup_reuses_source_steps_and_scoped_environment(self):
+        stage = {
+            "steps": [
+                {
+                    "name": "Install protoc + Rust toolchain",
+                    "if": "${{ steps.rust_ext.outcome != 'success' }}",
+                    "timeout-minutes": 7,
+                    "run": "bash scripts/upstream-protoc-install.sh",
+                },
+                {
+                    "name": "Install dependencies",
+                    "timeout-minutes": 29,
+                    "env": {"UV_SYSTEM_PYTHON": "1", "SGLANG_BUILD_RUST_EXTS":
+                            "${{ steps.rust_ext.outcome == 'success' && 'none' || '' }}"},
+                    "run": 'uv pip install -e "python[dev]" --index-strategy first-index',
+                },
+            ],
+        }
+        with patch.object(sglang.subprocess, "run") as execute:
+            sglang.setup(stage, {"SGLANG_IS_IN_CI": True})
+        protoc, install = execute.call_args_list
+        self.assertEqual(protoc.args[0][1], "7m")
+        self.assertEqual(protoc.args[0][-1], "bash scripts/upstream-protoc-install.sh")
+        self.assertEqual(install.args[0][1], "29m")
+        self.assertEqual(install.args[0][-1], 'uv pip install -e "python[dev]" --index-strategy first-index')
+        env = install.kwargs["env"]
+        self.assertEqual(env["SGLANG_IS_IN_CI"], "true")
+        self.assertEqual(env["UV_SYSTEM_PYTHON"], "1")
+        self.assertEqual(env["SGLANG_BUILD_RUST_EXTS"], "")

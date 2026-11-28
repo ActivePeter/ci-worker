@@ -27,10 +27,10 @@ class PollTests(unittest.TestCase):
 for arg; do
     case "$arg" in
         */branches/missing|*base=bad-pr*) exit 22 ;;
-        */branches/bad-pr) echo '{"name":"bad-pr","commit":{"sha":"skipped"}}'; exit ;;
+        */branches/bad-pr) echo '{"name":"bad-pr","commit":{"sha":"retained"}}'; exit ;;
         */branches/healthy) echo '{"name":"healthy","commit":{"sha":"valid"}}'; exit ;;
         *base=healthy*) echo '[]'; exit ;;
-        */commits/valid/status) echo '{"statuses":[]}'; exit ;;
+        */commits/retained/status|*/commits/valid/status) echo '{"statuses":[]}'; exit ;;
     esac
 done
 """)
@@ -44,8 +44,8 @@ done
             self.assertIn('missing (head lookup failed)', result.stderr)
             self.assertIn('bad-pr (PR lookup failed)', result.stderr)
             self.assertIn('queue valid branch-healthy', result.stdout)
-            self.assertNotIn('queue skipped', result.stdout)
-            self.assertIn('dispatched=1', result.stdout)
+            self.assertIn('queue retained branch-bad-pr', result.stdout)
+            self.assertIn('dispatched=2', result.stdout)
 
 
 if __name__ == '__main__':

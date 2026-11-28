@@ -39,6 +39,8 @@ def render(text, values):
             raise ValueError(f"unsupported SGLang workflow expression {key!r}")
         return str(values[key])
 
+    if isinstance(text, bool):
+        return str(text).lower()
     return EXPRESSION.sub(substitute, str(text))
 
 
@@ -64,27 +66,24 @@ def cpu_suites():
 
 def partitions():
     command = [sys.executable, "-I", COMPUTE_PARTITIONS]
-    help_text = subprocess.check_output([*command, "--help"], text=True)
-    if "--output-format" in help_text:
-        flag = "--output-format"
-    elif re.search(r"(?<!\S)--format(?:[\s=,{]|$)", help_text):
-        flag = "--format"
-    else:
-        raise ValueError("SGLang compute_partitions.py has no supported JSON output option")
     return json.loads(subprocess.check_output(
-        [*command, "--pr-test-yml", str(CALLER), flag, "json"],
+        [*command, "--pr-test-yml", str(CALLER), "--output-format", "json"],
         text=True,
     ))
 
 
-def run_step(stage):
+def source_step(stage, name, field, pattern):
     steps = [
         step for step in stage["steps"]
-        if re.search(r"(?m)^\s*python3\s+run_suite\.py(?:\s|$)", step.get("run", ""))
+        if "run" in step and re.search(pattern, step.get(field, ""), re.M)
     ]
     if len(steps) != 1:
-        raise ValueError("expected one SGLang CPU Run step invoking run_suite.py")
-    step = steps[0]
+        raise ValueError(f"expected one SGLang CPU {name} step")
+    return steps[0]
+
+
+def run_step(stage):
+    step = source_step(stage, "Run", "run", r"^\s*python3\s+run_suite\.py(?:\s|$)")
     source = step["run"].replace("\\\n", " ")
     command = next(line for line in source.splitlines()
                    if re.match(r"\s*python3\s+run_suite\.py(?:\s|$)", line))
@@ -127,7 +126,56 @@ def plan(stage, suites):
     print(json.dumps({"version": 1, "jobs": jobs, "report": False}))
 
 
-def run(suites, step, ident):
+def public_expressions():
+    # A SHA replay has no upstream change filters, PR bypass flags, or
+    # downloaded Rust artifact. Resolve these source expressions accordingly.
+    return {
+        "github.workspace": str(Path.cwd()),
+        "(fromJson(inputs.caller_inputs).skip_pr_test_health_check || "
+        "fromJson(inputs.caller_inputs).test_parallel_dispatch || "
+        "fromJson(inputs.caller_inputs).run_all_tests) && 'true' || 'false'": "false",
+        "github.ref == 'refs/heads/main' && 'true' || 'false'": "false",
+        "steps.rust_ext.outcome == 'success' && 'none' || ''": "",
+        "steps.rust_ext.outcome != 'success'": "true",
+        "steps.rust_ext.outputs.hit != 'true'": "true",
+        "fromJson(inputs.check_changes).continue_on_error == 'true' && '--continue-on-error' || ''": "",
+        "fromJson(inputs.check_changes).rust_workspace == 'true' && 'false' || 'true'": "true",
+    }
+
+
+def step_command(step, timeout, workflow_env, expressions):
+    env = os.environ | {
+        key: render(value, expressions)
+        for key, value in (workflow_env | step.get("env", {})).items()
+    }
+    working_dir = render(step.get("working-directory", "."), expressions)
+    return [
+        "timeout", f"{timeout}m", "bash", "--noprofile", "--norc",
+        "-eo", "pipefail", "-c", render(step["run"], expressions),
+    ], env, working_dir
+
+
+def setup(stage, workflow_env):
+    protoc = source_step(stage, "protoc install", "name", r"^Install protoc\b")
+    install = source_step(stage, "dependencies install", "name", r"^Install dependencies$")
+    expressions = public_expressions()
+    for step in (protoc, install):
+        if "if" in step:
+            condition = step["if"].strip()
+            if not EXPRESSION.fullmatch(condition):
+                condition = "${{ " + condition + " }}"
+            enabled = render(condition, expressions)
+            if enabled not in {"true", "false"}:
+                raise ValueError(f"invalid SGLang setup condition {condition!r}")
+            if enabled == "false":
+                continue
+        command, env, cwd = step_command(
+            step, minutes(step["timeout-minutes"]), workflow_env, expressions
+        )
+        subprocess.run(command, env=env, cwd=cwd, check=True)
+
+
+def run(suites, step, ident, workflow_env):
     suite, _, suffix = ident.rpartition("-p")
     if suite not in suites or not suffix.isdecimal():
         raise ValueError(f"invalid SGLang partition job {ident!r}")
@@ -135,33 +183,30 @@ def run(suites, step, ident):
     size = int(os.environ["CI_SGLANG_PARTITION_SIZE"])
     if not 0 <= index < size <= MAX_JOBS:
         raise ValueError(f"invalid index {index} for SGLang partition size {size}")
-    # Public runs use the upstream PR defaults. The worker has no caller
-    # change-detection outputs for a manually selected SHA.
-    expressions = {
+    expressions = public_expressions() | {
         "inputs.self_name": shlex.quote(suite),
         "matrix.partition": index,
         PARTITION_SIZE: size,
-        "fromJson(inputs.check_changes).continue_on_error == 'true' && '--continue-on-error' || ''": "",
-        "fromJson(inputs.check_changes).rust_workspace == 'true' && 'false' || 'true'": "true",
     }
-    env = os.environ | {
-        key: render(value, expressions) for key, value in step.get("env", {}).items()
-    }
-    command = render(step["run"], expressions)
-    os.execvpe("timeout", [
-        "timeout", f"{suites[suite]}m", "bash", "--noprofile", "--norc",
-        "-eo", "pipefail", "-c", command,
-    ], env)
+    command, env, cwd = step_command(step, suites[suite], workflow_env, expressions)
+    os.chdir(cwd)
+    os.execvpe(command[0], command, env)
 
 
 def main():
-    stage = workflow(STAGE)["jobs"]["run"]
+    source = workflow(STAGE)
+    stage = source["jobs"]["run"]
+    workflow_env = source.get("env", {}) | stage.get("env", {})
+    mode = sys.argv[1]
+    if mode == "setup":
+        setup(stage, workflow_env)
+        return
     suites = cpu_suites()
     step = run_step(stage)
-    if sys.argv[1] == "plan":
+    if mode == "plan":
         plan(stage, suites)
     else:
-        run(suites, step, sys.argv[2])
+        run(suites, step, sys.argv[2], workflow_env)
 
 
 if __name__ == "__main__":

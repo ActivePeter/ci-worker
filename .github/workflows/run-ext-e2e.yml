@@ -33,7 +33,7 @@ jobs:
   case-config:
     runs-on: ubuntu-24.04
     outputs:
-      sha: ${{ steps.case.outputs.sha }}
+      sha: ${{ steps.resolve.outputs.sha }}
       timeout: ${{ steps.case.outputs.timeout }}
     steps:
       - name: Read the requested ext ref
@@ -43,15 +43,34 @@ jobs:
           ref: ${{ github.event.inputs.ref }}
           token: ${{ secrets.GIE_GIT_TOKEN }}
           persist-credentials: false
+      - id: resolve
+        name: Record the ext commit SHA
+        run: |
+          sha=$(git rev-parse --verify HEAD)
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
       - id: case
         name: Read the timeout used by ext CI
         env:
           E2E_CASE: ${{ github.event.inputs.case }}
         run: |
-          sha=$(git rev-parse HEAD)
           case_config=$(python3 e2e/harness/ci.py discover --only "$E2E_CASE")
           timeout=$(jq -er '.include[0].timeout' <<< "$case_config")
-          printf 'sha=%s\ntimeout=%s\n' "$sha" "$timeout" >> "$GITHUB_OUTPUT"
+          printf 'timeout=%s\n' "$timeout" >> "$GITHUB_OUTPUT"
+      - name: Checkout the status writer
+        if: failure() && steps.resolve.outputs.sha != ''
+        uses: actions/checkout@v4
+        with:
+          path: ciw
+          persist-credentials: false
+      - name: Mark case configuration failure
+        if: failure() && steps.resolve.outputs.sha != ''
+        env:
+          GIE_GIT_TOKEN: ${{ secrets.GIE_GIT_TOKEN }}
+          E2E_CASE: ${{ github.event.inputs.case }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          python3 ciw/ci/status.py goodputai/goodput-infer-ext "$SHA" failure \
+            "ci/public-worker/e2e-$E2E_CASE" "case $E2E_CASE configuration failed"
 
   e2e:
     needs: case-config

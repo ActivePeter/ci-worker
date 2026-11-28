@@ -33,12 +33,13 @@ elif [[ -n "$TARGET_BRANCHES" ]]; then
         echo "::warning::skip $REPO branch $branch (head lookup failed)" >&2
         continue
       fi
+      printf '%s\n' "$head"
       if ! pulls=$(get "repos/$REPO/pulls?state=open&base=$encoded&per_page=100" |
         jq -r --arg r "$REPO" '.[] | select(.head.repo.full_name==$r) | "\(.head.sha) pr-\(.number)"'); then
-        echo "::warning::skip $REPO branch $branch (PR lookup failed)" >&2
+        echo "::warning::skip $REPO PRs for branch $branch (PR lookup failed)" >&2
         continue
       fi
-      printf '%s\n' "$head" "$pulls"
+      printf '%s\n' "$pulls"
     done
   )
   work=$(printf '%s\n' "$work" | sort -u -k1,1)

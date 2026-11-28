@@ -7,11 +7,9 @@ case "${1:-}" in
     exec /usr/bin/python3 "$(dirname "$0")/../sglang.py" plan
     ;;
   setup)
-    bash scripts/ci/utils/install_rust_protoc.sh
-    UV_SYSTEM_PYTHON=1 uv pip install -e "python[dev]" --index-strategy unsafe-best-match --prerelease allow
+    exec /usr/bin/python3 "$(dirname "$0")/../sglang.py" setup
     ;;
   run)
-    export SGLANG_IS_IN_CI=true USE_VENV=false
     exec /usr/bin/python3 "$(dirname "$0")/../sglang.py" run "${2:?missing partition job}"
     ;;
   report)
