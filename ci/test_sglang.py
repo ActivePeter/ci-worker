@@ -80,7 +80,7 @@ class SGLangBridgeTest(unittest.TestCase):
             ],
         }
         with patch.object(sglang.subprocess, "run") as execute:
-            sglang.setup(stage, {"SGLANG_IS_IN_CI": True})
+            sglang.setup(stage["steps"], {"SGLANG_IS_IN_CI": True})
         protoc, install = execute.call_args_list
         self.assertEqual(protoc.args[0][1], "7m")
         self.assertEqual(protoc.args[0][-1], "bash scripts/upstream-protoc-install.sh")
@@ -90,3 +90,36 @@ class SGLangBridgeTest(unittest.TestCase):
         self.assertEqual(env["SGLANG_IS_IN_CI"], "true")
         self.assertEqual(env["UV_SYSTEM_PYTHON"], "1")
         self.assertEqual(env["SGLANG_BUILD_RUST_EXTS"], "")
+
+    def test_executed_steps_reject_unknown_keys_and_name_them(self):
+        for key in ("shell", "continue-on-error"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                sglang.source_step(
+                    [{"name": "Install dependencies", "run": "uv pip install .", key: True}],
+                    "dependencies install", "name", r"^Install dependencies$",
+                )
+
+    def test_stage_rejects_unknown_run_and_uses_before_suite(self):
+        protoc = {"name": "Install protoc", "run": "bash protoc.sh", "timeout-minutes": 10}
+        dependencies = {"name": "Install dependencies", "run": "uv pip install .", "timeout-minutes": 20}
+        run = {
+            "timeout-minutes": "${{ fromJson(inputs.run_timeout_minutes) }}",
+            "run": (
+                "python3 run_suite.py --suite ${{ inputs.self_name }} "
+                "--auto-partition-id ${{ matrix.partition }} "
+                "--auto-partition-size ${{ fromJson(inputs.partitions)[inputs.self_name].size }}"
+            ),
+        }
+        before_run = [{"uses": "./.github/actions/check-maintenance"}, protoc, dependencies]
+        self.assertEqual(sglang.stage_steps({"steps": [*before_run, run]}), ((protoc, dependencies), run))
+        for unsupported in ({"name": "New preparation", "run": "echo prepare"},
+                            {"uses": "example/new-action@v1"}):
+            with self.subTest(step=unsupported), self.assertRaisesRegex(ValueError, "before Run"):
+                sglang.stage_steps({"steps": [*before_run, unsupported, run]})
+
+    def test_workflow_env_rejects_non_scalar_values(self):
+        for value in (None, 2.5, [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, type(value).__name__):
+                sglang.step_command({"run": "true"}, 1, {"BAD_ENV": value}, {})
+        _, env, _ = sglang.step_command({"run": "true"}, 1, {"A": 7, "B": False, "C": "text"}, {})
+        self.assertEqual([env[key] for key in ("A", "B", "C")], ["7", "false", "text"])

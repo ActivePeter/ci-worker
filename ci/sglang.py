@@ -21,6 +21,31 @@ EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 RUN_TIMEOUT = "fromJson(inputs.run_timeout_minutes)"
 PARTITION_SIZE = "fromJson(inputs.partitions)[inputs.self_name].size"
 
+EXECUTED_STEP_KEYS = {"name", "id", "if", "run", "env", "timeout-minutes", "working-directory"}
+# Each group corresponds to a row in the PR's upstream workflow differences.
+# Identities are (name, id, uses); a missing uses denotes a shell step.
+SKIPPED_BEFORE_RUN = {
+    "公共 checkout 与工具安装": {
+        ("Checkout code", None, "actions/checkout@v4"),
+        ("Set up Python", None, "actions/setup-python@v5"),
+        ("Install uv", None, "astral-sh/setup-uv@v5"),
+    },
+    "check-pr-test-health": {(None, None, "./.github/actions/check-pr-test-health")},
+    "check-maintenance": {(None, None, "./.github/actions/check-maintenance")},
+    "Rust 工件和缓存": {
+        ("Download prebuilt Rust extensions", "rust_ext", "actions/download-artifact@v4"),
+        (None, "rust_ext", "./.github/actions/download-rust-ext"),
+        ("Rust cache (rust/ workspace)", None, "Swatinem/rust-cache@v2"),
+    },
+    "HF cache": {
+        ("Cache HF hub", None, "actions/cache@v4"),
+        ("Restore HF hub cache", None, "actions/cache/restore@v4"),
+        ("Record restored HF cache size", "hf_cache_before", None),
+    },
+    "磁盘清理": {("Free disk space", None, None)},
+    "实时分区模型": {("Fetch live partition model", None, None)},
+}
+
 
 def workflow(path):
     return yaml.safe_load(path.read_text())
@@ -39,6 +64,8 @@ def render(text, values):
             raise ValueError(f"unsupported SGLang workflow expression {key!r}")
         return str(values[key])
 
+    if not isinstance(text, (str, int, bool)):
+        raise ValueError(f"SGLang workflow value must be str, int, or bool; got {type(text).__name__}")
     if isinstance(text, bool):
         return str(text).lower()
     return EXPRESSION.sub(substitute, str(text))
@@ -72,18 +99,22 @@ def partitions():
     ))
 
 
-def source_step(stage, name, field, pattern):
+def source_step(steps, name, field, pattern):
     steps = [
-        step for step in stage["steps"]
+        step for step in steps
         if "run" in step and re.search(pattern, step.get(field, ""), re.M)
     ]
     if len(steps) != 1:
         raise ValueError(f"expected one SGLang CPU {name} step")
-    return steps[0]
+    step = steps[0]
+    unexpected = set(step) - EXECUTED_STEP_KEYS
+    if unexpected:
+        raise ValueError(f"unsupported SGLang CPU {name} step keys: {', '.join(sorted(unexpected))}")
+    return step
 
 
 def run_step(stage):
-    step = source_step(stage, "Run", "run", r"^\s*python3\s+run_suite\.py(?:\s|$)")
+    step = source_step(stage["steps"], "Run", "run", r"^\s*python3\s+run_suite\.py(?:\s|$)")
     source = step["run"].replace("\\\n", " ")
     command = next(line for line in source.splitlines()
                    if re.match(r"\s*python3\s+run_suite\.py(?:\s|$)", line))
@@ -98,6 +129,24 @@ def run_step(stage):
     if step.get("timeout-minutes", "").strip() != "${{ " + RUN_TIMEOUT + " }}":
         raise ValueError("SGLang CPU Run step must use the caller run_timeout_minutes")
     return step
+
+
+def stage_steps(stage):
+    test = run_step(stage)
+    steps = stage["steps"]
+    before_run = steps[:next(index for index, step in enumerate(steps) if step is test)]
+    installs = (
+        source_step(before_run, "protoc install", "name", r"^Install protoc\b"),
+        source_step(before_run, "dependencies install", "name", r"^Install dependencies$"),
+    )
+    skipped = set().union(*SKIPPED_BEFORE_RUN.values())
+    for step in before_run:
+        if any(step is install for install in installs):
+            continue
+        identity = (step.get("name"), step.get("id"), step.get("uses"))
+        if ("run" in step) == ("uses" in step) or identity not in skipped:
+            raise ValueError(f"unrecognized SGLang CPU step before Run: {identity!r}")
+    return installs, test
 
 
 def plan(stage, suites):
@@ -155,24 +204,26 @@ def step_command(step, timeout, workflow_env, expressions):
     ], env, working_dir
 
 
-def setup(stage, workflow_env):
-    protoc = source_step(stage, "protoc install", "name", r"^Install protoc\b")
-    install = source_step(stage, "dependencies install", "name", r"^Install dependencies$")
+def step_enabled(step, expressions):
+    if "if" not in step:
+        return True
+    condition = step["if"].strip()
+    if not EXPRESSION.fullmatch(condition):
+        condition = "${{ " + condition + " }}"
+    enabled = render(condition, expressions)
+    if enabled not in {"true", "false"}:
+        raise ValueError(f"invalid SGLang step condition {condition!r}")
+    return enabled == "true"
+
+
+def setup(steps, workflow_env):
     expressions = public_expressions()
-    for step in (protoc, install):
-        if "if" in step:
-            condition = step["if"].strip()
-            if not EXPRESSION.fullmatch(condition):
-                condition = "${{ " + condition + " }}"
-            enabled = render(condition, expressions)
-            if enabled not in {"true", "false"}:
-                raise ValueError(f"invalid SGLang setup condition {condition!r}")
-            if enabled == "false":
-                continue
-        command, env, cwd = step_command(
-            step, minutes(step["timeout-minutes"]), workflow_env, expressions
-        )
-        subprocess.run(command, env=env, cwd=cwd, check=True)
+    for step in steps:
+        if step_enabled(step, expressions):
+            command, env, cwd = step_command(
+                step, minutes(step["timeout-minutes"]), workflow_env, expressions
+            )
+            subprocess.run(command, env=env, cwd=cwd, check=True)
 
 
 def run(suites, step, ident, workflow_env):
@@ -188,6 +239,8 @@ def run(suites, step, ident, workflow_env):
         "matrix.partition": index,
         PARTITION_SIZE: size,
     }
+    if not step_enabled(step, expressions):
+        raise ValueError("SGLang CPU Run condition skipped the test suite")
     command, env, cwd = step_command(step, suites[suite], workflow_env, expressions)
     os.chdir(cwd)
     os.execvpe(command[0], command, env)
@@ -198,11 +251,11 @@ def main():
     stage = source["jobs"]["run"]
     workflow_env = source.get("env", {}) | stage.get("env", {})
     mode = sys.argv[1]
+    installs, step = stage_steps(stage)
     if mode == "setup":
-        setup(stage, workflow_env)
+        setup(installs, workflow_env)
         return
     suites = cpu_suites()
-    step = run_step(stage)
     if mode == "plan":
         plan(stage, suites)
     else:
