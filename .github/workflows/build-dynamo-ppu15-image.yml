@@ -314,7 +314,9 @@ jobs:
             https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz
           echo "c14340087103ba9dadf61d45acd20675490fd0ccbd56ac7901fc1b502137f44b  $temp/crane.tar.gz" | sha256sum --check
           tar -xzf "$temp/crane.tar.gz" -C "$WORK/bin" crane
-          test "$("$WORK/bin/crane" version)" = v0.20.2
+          ver=$("$WORK/bin/crane" version)
+          echo "crane version: $ver"
+          test "${ver#v}" = 0.20.2
 
       - name: Push only the selected images' delta to GHCR
         if: inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend)

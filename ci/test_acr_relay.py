@@ -101,7 +101,7 @@ class RelayTests(unittest.TestCase):
                     {"GH_TOKEN", "GITHUB_TOKEN", "REGISTRY_AUTH_FILE", "XDG_RUNTIME_DIR"}}
         self.env.update(DOCKER_CONFIG=str(docker_config), NO_PROXY="127.0.0.1,localhost",
                         no_proxy="127.0.0.1,localhost")
-        self.assertEqual(b"v0.20.2", self.external([self.crane, "version"]).strip())
+        self.assertEqual(b"0.20.2", self.external([self.crane, "version"]).strip().removeprefix(b"v"))
         self.acr = self.registry("acr")
         self.ghcr = self.registry("ghcr")
         self.base = f"{self.acr}/goodputai/sglang:test"
