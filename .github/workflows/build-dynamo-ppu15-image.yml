@@ -22,6 +22,18 @@ on:
         required: true
         default: false
         type: boolean
+      publish_mode:
+        description: Publish through the GHCR delta relay or directly to ACR
+        required: true
+        type: choice
+        options:
+          - ghcr_relay
+          - direct_acr
+        default: ghcr_relay
+      relay_wait_minutes:
+        description: Minutes to wait for ACR and clean up the relay (0 submits only)
+        type: string
+        default: '0'
 
 permissions:
   contents: read
@@ -204,7 +216,7 @@ jobs:
           printf 'image=%s\nimage_id=%s\n' "$image" "$image_id" | tee -a "$GITHUB_OUTPUT"
 
       - name: Publish the verified runtime
-        if: inputs.push_runtime
+        if: inputs.push_runtime && inputs.publish_mode == 'direct_acr'
         env:
           IMAGE: ${{ steps.runtime.outputs.image }}
           IMAGE_ID: ${{ steps.runtime.outputs.image_id }}
@@ -256,7 +268,7 @@ jobs:
             --work "$WORK/frontend-evidence"
 
       - name: Publish the verified frontend
-        if: inputs.push_frontend
+        if: inputs.push_frontend && inputs.publish_mode == 'direct_acr'
         env:
           REGISTRY: ${{ env.ACR_REGISTRY_URL }}
         run: |
@@ -279,6 +291,104 @@ jobs:
           value.update(published=True,registry_image=target,registry_digest=digest)
           (root/'frontend-published.json').write_text(json.dumps(value,indent=2)+'\n')
           PY
+
+      - name: Checkout the relay script at the workflow revision
+        if: inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ActivePeter/ci-worker
+          ref: ${{ github.sha }}
+          path: ciw
+          persist-credentials: false
+
+      - name: Install and verify crane v0.20.2
+        if: inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend)
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/bin" "$WORK/relay-tmp"
+          export TMPDIR="$WORK/relay-tmp"
+          temp=$(mktemp -d -t acr-relay-XXXX)
+          trap 'rm -rf -- "$temp"' EXIT
+          curl --fail --silent --show-error --location --max-time 120 \
+            --output "$temp/crane.tar.gz" \
+            https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz
+          echo "c14340087103ba9dadf61d45acd20675490fd0ccbd56ac7901fc1b502137f44b  $temp/crane.tar.gz" | sha256sum --check
+          tar -xzf "$temp/crane.tar.gz" -C "$WORK/bin" crane
+          test "$("$WORK/bin/crane" version)" = v0.20.2
+
+      - name: Push only the selected images' delta to GHCR
+        if: inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend)
+        env:
+          ACR_REGISTRY_USERNAME: ${{ secrets.ACR_REGISTRY_USERNAME }}
+          ACR_REGISTRY_PASSWORD: ${{ secrets.ACR_REGISTRY_PASSWORD }}
+          GHCR_RELAY_USERNAME: ${{ vars.GHCR_RELAY_USERNAME || github.actor }}
+          GHCR_RELAY_PUSH_TOKEN: ${{ secrets.GHCR_RELAY_PUSH_TOKEN }}
+          PUBLISH_RUNTIME: ${{ inputs.push_runtime }}
+          PUBLISH_FRONTEND: ${{ inputs.push_frontend }}
+          RUNTIME_IMAGE: ${{ steps.runtime.outputs.image }}
+          RUNTIME_ID: ${{ steps.runtime.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GHCR_RELAY_PUSH_TOKEN" ]]; then
+            echo "::error::GHCR_RELAY_PUSH_TOKEN must be configured for relay publication"
+            exit 1
+          fi
+          engine=$(jq -er '.engine_image + "@" + .engine_digest' release-infra/container/ppu/ppu15-inputs.json)
+          handoff="$WORK/ppu15-runtime/relay-handoff.json"
+          args=(--base-ref "$engine" --crane-bin "$WORK/bin/crane" --handoff-out "$handoff"
+            --relay-ref "ghcr.io/goodputai/acr-relay-delta:$GITHUB_RUN_ID-$REVISION"
+            --github-run-url "$GITHUB_RUN_URL")
+          if [[ "$PUBLISH_RUNTIME" == true ]]; then
+            args+=(--local-runtime-ref "$RUNTIME_IMAGE" --runtime-image-id "$RUNTIME_ID"
+              --target-runtime-ref "$RUNTIME_IMAGE")
+          fi
+          if [[ "$PUBLISH_FRONTEND" == true ]]; then
+            local_frontend="$WORK/frontend-evidence/frontend-local-image.json"
+            jq -e '.verify.contract_gate == "pass"' "$local_frontend" >/dev/null
+            frontend=$(jq -er '.image' "$local_frontend")
+            frontend_id=$(jq -er '.image_id | select(test("^sha256:[0-9a-f]{64}$"))' "$local_frontend")
+            args+=(--local-frontend-ref "$frontend" --frontend-image-id "$frontend_id"
+              --target-frontend-ref "$ACR_REGISTRY_URL/goodputai/dynamo-frontend:${frontend##*:}")
+          fi
+          export TMPDIR="$WORK/relay-tmp"
+          sudo --preserve-env=TMPDIR,ACR_REGISTRY_USERNAME,ACR_REGISTRY_PASSWORD,GHCR_RELAY_USERNAME,GHCR_RELAY_PUSH_TOKEN \
+            python3 ciw/ci/acr_relay.py stage1-push-delta "${args[@]}"
+          sudo chown "$(id -u):$(id -g)" "$handoff"
+
+      - name: Archive the relay handoff for Stage 2
+        if: inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: acr-relay-handoff
+          path: /build/work/ppu15-runtime/relay-handoff.json
+          if-no-files-found: error
+
+      - name: Wait for ACR publication and clean up GHCR
+        if: inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend) && inputs.relay_wait_minutes != '0'
+        env:
+          ACR_REGISTRY_USERNAME: ${{ secrets.ACR_REGISTRY_USERNAME }}
+          ACR_REGISTRY_PASSWORD: ${{ secrets.ACR_REGISTRY_PASSWORD }}
+          GHCR_RELAY_PUSH_TOKEN: ${{ secrets.GHCR_RELAY_PUSH_TOKEN }}
+          GHCR_RELAY_DELETE_TOKEN: ${{ secrets.GHCR_RELAY_DELETE_TOKEN }}
+          WAIT_MINUTES: ${{ inputs.relay_wait_minutes }}
+        run: |
+          set -euo pipefail
+          [[ "$WAIT_MINUTES" =~ ^[1-9][0-9]*$ ]]
+          export TMPDIR="$WORK/relay-tmp"
+          python3 ciw/ci/acr_relay.py wait-and-cleanup \
+            --crane-bin "$WORK/bin/crane" \
+            --handoff-file "$WORK/ppu15-runtime/relay-handoff.json" \
+            --runtime-receipt-out "$WORK/ppu15-runtime/runtime-published.json" \
+            --frontend-receipt-out "$WORK/frontend-evidence/frontend-published.json" \
+            --wait-timeout "$((WAIT_MINUTES * 60))"
+
+      - name: Archive the relay runtime publication receipt
+        if: always() && inputs.publish_mode == 'ghcr_relay' && inputs.push_runtime && inputs.relay_wait_minutes != '0'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: acr-relay-runtime-publication
+          path: /build/work/ppu15-runtime/runtime-published.json
+          if-no-files-found: warn
 
       - name: Report Docker space after frontend build and publication
         if: always() && steps.frontend-build.outcome != 'skipped'
