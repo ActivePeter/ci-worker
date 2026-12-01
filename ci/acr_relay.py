@@ -1,6 +1,6 @@
 """Orchestrate an increment-only OCI relay with crane and GitHub Packages."""
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 import csv
 import errno
 from functools import partial
@@ -18,12 +18,15 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from urllib.parse import quote
 
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 BASE_UNAVAILABLE = re.compile(r"no such image|no such object", re.I)
-MANIFEST_ABSENT = re.compile(r"\b(?:MANIFEST_UNKNOWN|NAME_UNKNOWN)\b")
+MANIFEST_ABSENT = re.compile(r"\b(?:MANIFEST_UNKNOWN|NAME_UNKNOWN):")
+HTTP_STATUS = re.compile(r"\b(?:HTTP|unexpected status code) (\d{3})\b")
+KEEP_TAG = "keep"
 CONFIG_FIELDS = ("Env", "Labels", "WorkingDir", "User", "Entrypoint", "Cmd")
 SCHEMA_VERSION = 1
 REGISTRY_ENV = (
@@ -42,6 +45,13 @@ class CommandError(RelayError):
         error = result.get("error") or f'exit {result["returncode"]}'
         details = result.get("stderr", "")
         super().__init__(f'{label}: {error}' + (f' ({details})' if details else ''))
+
+
+def manifest_absent(result):
+    message = result.get("stderr", "")
+    return bool(MANIFEST_ABSENT.search(message)) and all(
+        status == "404" for status in HTTP_STATUS.findall(message)
+    )
 
 
 def check_digest(value):
@@ -126,15 +136,24 @@ class Commands:
                 raise RelayError(f"{label}: wait deadline exceeded")
             try:
                 with (output.open("wb") if output else nullcontext()) as stream:
-                    process = subprocess.run(
-                        command, check=False, timeout=min(self.args.timeout, remaining), env=self.env,
+                    with subprocess.Popen(
+                        command, env=self.env, start_new_session=True,
                         stdout=stream if output else subprocess.PIPE, stderr=subprocess.PIPE,
-                        input=input_bytes,
-                    )
+                        stdin=subprocess.PIPE if input_bytes is not None else None,
+                    ) as process:
+                        try:
+                            stdout, stderr = process.communicate(
+                                input=input_bytes, timeout=min(self.args.timeout, remaining),
+                            )
+                        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                            with suppress(ProcessLookupError):
+                                os.killpg(process.pid, signal.SIGKILL)
+                            process.wait()
+                            raise
                 result = {"returncode": process.returncode}
                 # Login output may contain authorization diagnostics.
                 if process.returncode and not sensitive:
-                    result["stderr"] = process.stderr.decode(errors="replace").strip()[-1500:]
+                    result["stderr"] = stderr.decode(errors="replace").strip()[-1500:]
             except subprocess.TimeoutExpired:
                 result = {"returncode": None, "error": f"timeout after {min(self.args.timeout, remaining):g}s"}
             result["duration_ms"] = round((time.monotonic() - started) * 1000)
@@ -142,11 +161,11 @@ class Commands:
             print(json.dumps({"operation": label, "attempt": index + 1,
                               **{k: v for k, v in result.items() if k != "stderr"}}), file=sys.stderr)
             if result["returncode"] == 0:
-                return process.stdout, {
+                return stdout, {
                     "attempts": len(attempts), "duration_ms": round((time.monotonic() - start) * 1000),
                     "attempt_log": [{k: v for k, v in entry.items() if k != "stderr"} for entry in attempts],
                 }
-            if index + 1 == limit or MANIFEST_ABSENT.search(result.get("stderr", "")):
+            if index + 1 == limit or manifest_absent(result):
                 raise CommandError(label, result)
             delay = min(60, self.args.retry_backoff * (2 ** min(index, 16)))
             if deadline is not None:
@@ -161,7 +180,7 @@ class Commands:
     def authenticated(self, ref, user_var, token_var):
         """Use a separate Docker config for each explicitly authenticated registry."""
         username, secret = os.getenv(user_var), os.getenv(token_var)
-        if (not username and not secret) or (not secret and user_var == "GHCR_RELAY_USERNAME"):
+        if not username and not secret:
             yield self
             return
         if not username or not secret:
@@ -191,12 +210,14 @@ def is_whiteout(info):
 
 
 def overlay_opaque(path):
-    try:
-        return os.getxattr(path, "trusted.overlay.opaque", follow_symlinks=False) == b"y"
-    except OSError as exc:
-        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
-            raise
-        return False
+    for scope in ("trusted", "user"):
+        try:
+            if os.getxattr(path, f"{scope}.overlay.opaque", follow_symlinks=False) == b"y":
+                return True
+        except OSError as exc:
+            if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                raise
+    return False
 
 
 def pax_xattrs(path):
@@ -337,9 +358,22 @@ def crane_csv(values):
     return output.getvalue()[:-2]
 
 
+def ensure_keep(commands, relay_ref, folder):
+    keep = f"{repository(relay_ref)}:{KEEP_TAG}"
+    if check_target(commands, keep, allow_existing=True):
+        return
+    path = folder / "empty.tar.gz"
+    with path.open("wb") as raw, gzip.GzipFile(filename=path.name, fileobj=raw, mode="wb", mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w|", format=tarfile.PAX_FORMAT):
+            pass
+    commands.crane("push GHCR keep sentinel", "append", "--oci-empty-base",
+                   "-f", crane_csv([str(path)]), "-t", keep)
+
+
 def stage1(args):
     commands = Commands(args)
-    tag_ref(args.relay_ref)
+    if tag_ref(args.relay_ref).rsplit(":", 1)[1] == KEEP_TAG:
+        raise RelayError(":keep is reserved for the GHCR package sentinel")
     registry(args.base_ref)
     images = {}
     for role in ("runtime", "frontend"):
@@ -380,6 +414,7 @@ def stage1(args):
         command = ["append", "--oci-empty-base", "-t", args.relay_ref]
         for path in paths:
             command += ["-f", crane_csv([str(path)])]
+        ensure_keep(ghcr, args.relay_ref, Path(tmp))
         _, upload = ghcr.crane("push GHCR delta", *command)
         digest = ghcr.digest(args.relay_ref)
         _, manifest = ghcr.manifest(image_digest_ref(args.relay_ref, digest))
@@ -497,7 +532,7 @@ def check_target(commands, ref, allow_existing):
     try:
         commands.digest(ref)
     except CommandError as exc:
-        if MANIFEST_ABSENT.search(exc.result.get("stderr", "")):
+        if manifest_absent(exc.result):
             return False
         raise RelayError(f"cannot establish target tag absence: {exc}") from exc
     if not allow_existing:
@@ -532,17 +567,23 @@ def stage2(args):
     with commands.authenticated(base, "ACR_REGISTRY_USERNAME", "ACR_REGISTRY_PASSWORD") as acr, \
             commands.authenticated(relay_ref, "GHCR_RELAY_USERNAME", "GHCR_RELAY_PULL_TOKEN") as ghcr, \
             tempfile.TemporaryDirectory(prefix="acr-relay-s2-") as folder:
-        existing = {role: check_target(acr, ref, args.allow_existing) for role, ref in targets.items()}
+        existing = {role: check_publication(acr, ref, images[role], handoff)
+                    for role, ref in targets.items() if check_target(acr, ref, args.allow_existing)}
         _, manifest = ghcr.manifest(pinned_relay)
         check_layers(manifest, handoff["layers"])
         paths, downloads = [], []
-        if not all(existing.values()):
+        if len(existing) != len(targets):
             for index, layer in enumerate(handoff["layers"]):
                 path = Path(folder) / f"delta_{index}.tar.gz"
                 _, metrics = ghcr.crane("download GHCR delta", "blob",
                                             image_digest_ref(relay_ref, layer["digest"]), output=path)
-                if layer_record(path) != layer:
-                    raise RelayError(f"downloaded delta integrity mismatch at index {index}")
+                error = f"downloaded delta integrity mismatch at index {index}"
+                try:
+                    actual = layer_record(path)
+                except (OSError, EOFError, zlib.error) as exc:
+                    raise RelayError(error) from exc
+                if actual != layer:
+                    raise RelayError(error)
                 downloads.append({**layer, **metrics})
                 paths.append(path)
 
@@ -553,7 +594,7 @@ def stage2(args):
                 continue
             ref, image = targets[role], images[role]
             metrics = {"layers": downloads, "attempts": 0, "duration_ms": 0}
-            if not existing[role]:
+            if role not in existing:
                 effective = runtime_ref or image_digest_ref(base, acr.digest(base))
                 _, original = acr.config(effective)
                 expected_diff_ids = handoff["base_diff_ids"]
@@ -573,7 +614,7 @@ def stage2(args):
                         command += ["--append", crane_csv([str(path)])]
                 _, upload = acr.crane(f"publish {role}", *command)
                 metrics.update(upload)
-            ident = check_publication(acr, ref, image, handoff)
+            ident = existing.get(role) or check_publication(acr, ref, image, handoff)
             if role == "runtime":
                 runtime_ref = image_digest_ref(ref, ident[1])
             receipt = make_receipt(role, ref, image, ident, handoff, metrics)
@@ -590,6 +631,10 @@ def package_path(relay_ref, org, package):
     return f"/orgs/{quote(org or owner, safe='')}/packages/container/{quote(package or name, safe='')}/versions"
 
 
+def version_tags(version):
+    return ((version.get("metadata") or {}).get("container") or {}).get("tags") or []
+
+
 def gh_delete(commands, args, relay_ref, digest):
     scope = package_path(relay_ref, args.org, args.package)
     digest = check_digest(digest) if digest else None
@@ -597,6 +642,8 @@ def gh_delete(commands, args, relay_ref, digest):
     if digest is None and "@" in suffix:
         digest = check_digest(suffix.rsplit("@", 1)[1])
     tag = suffix.rsplit(":", 1)[-1]
+    if tag == KEEP_TAG:
+        raise RelayError("refusing to delete the GHCR :keep sentinel")
     if digest is None:
         tag_ref(relay_ref)
     token = os.getenv("GHCR_RELAY_DELETE_TOKEN") or os.getenv("GHCR_RELAY_PUSH_TOKEN")
@@ -608,13 +655,21 @@ def gh_delete(commands, args, relay_ref, digest):
     versions = [version for page in json.loads(versions) for version in page]
     matches = [version for version in versions if
                (version["name"] == digest if digest else
-                tag in version.get("metadata", {}).get("container", {}).get("tags", []))]
+                tag in version_tags(version))]
     if not matches:
         return {"deleted": False}
     if len(matches) != 1 or not isinstance(matches[0]["id"], int) or matches[0]["id"] <= 0:
         raise RelayError("GHCR package version match is ambiguous")
+    if KEEP_TAG in version_tags(matches[0]):
+        raise RelayError("refusing to delete the GHCR :keep sentinel")
     version = matches[0]["id"]
-    commands.run([gh, "api", "-X", "DELETE", f"{scope}/{version}"], "delete GHCR package version", retry=False)
+    try:
+        commands.run([gh, "api", "-X", "DELETE", f"{scope}/{version}"], "delete GHCR package version", retry=False)
+    except CommandError as exc:
+        message = exc.result.get("stderr", "")
+        if "400" in HTTP_STATUS.findall(message) and "last version" in message.lower():
+            raise RelayError("GHCR rejected deletion of the last package version (HTTP 400): missing :keep sentinel") from exc
+        raise
     remaining, _ = commands.run([gh, "api", "--paginate", "--slurp", f"{scope}?per_page=100"],
                                 "verify GHCR package version deletion")
     if any(row["id"] == version for page in json.loads(remaining) for row in page):

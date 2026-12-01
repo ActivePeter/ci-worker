@@ -32,6 +32,7 @@ on:
         default: ghcr_relay
       relay_wait_minutes:
         description: Minutes to wait for ACR and clean up the relay (0 submits only)
+        required: true
         type: string
         default: '0'
 
@@ -53,6 +54,29 @@ jobs:
       CARGO_HOME: /build/work/cargo-home
       RUSTUP_HOME: /build/work/rustup-home
     steps:
+      - name: Validate source and revision inputs
+        env:
+          WAIT_MINUTES: ${{ inputs.relay_wait_minutes }}
+          RELAY_PUBLISH: ${{ inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend) }}
+          GHCR_RELAY_USERNAME: ${{ inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend) && vars.GHCR_RELAY_USERNAME || '' }}
+          GHCR_RELAY_PUSH_TOKEN: ${{ inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend) && secrets.GHCR_RELAY_PUSH_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          [[ "$DYNAMO_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$REVISION" =~ ^[1-9][0-9]*$ ]]
+          if [[ ! "$WAIT_MINUTES" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::relay_wait_minutes must be a nonnegative integer"
+            exit 1
+          fi
+          if [[ "$RELAY_PUBLISH" == true ]]; then
+            for name in GHCR_RELAY_USERNAME GHCR_RELAY_PUSH_TOKEN; do
+              if [[ -z "${!name}" ]]; then
+                echo "::error::$name must be configured for relay publication"
+                exit 1
+              fi
+            done
+          fi
+
       - name: Clean hosted runner disk
         run: |
           set -euo pipefail
@@ -96,11 +120,6 @@ jobs:
           test "$docker_root" = /build/docker
           test "$driver" = overlay2
           df -h / /mnt /build
-
-      - name: Validate source and revision inputs
-        run: |
-          [[ "$DYNAMO_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$REVISION" =~ ^[1-9][0-9]*$ ]]
 
       - name: Checkout packaging scripts
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -296,7 +315,6 @@ jobs:
         if: inputs.publish_mode == 'ghcr_relay' && (inputs.push_runtime || inputs.push_frontend)
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          repository: ActivePeter/ci-worker
           ref: ${{ github.sha }}
           path: ciw
           persist-credentials: false
@@ -323,7 +341,7 @@ jobs:
         env:
           ACR_REGISTRY_USERNAME: ${{ secrets.ACR_REGISTRY_USERNAME }}
           ACR_REGISTRY_PASSWORD: ${{ secrets.ACR_REGISTRY_PASSWORD }}
-          GHCR_RELAY_USERNAME: ${{ vars.GHCR_RELAY_USERNAME || github.actor }}
+          GHCR_RELAY_USERNAME: ${{ vars.GHCR_RELAY_USERNAME }}
           GHCR_RELAY_PUSH_TOKEN: ${{ secrets.GHCR_RELAY_PUSH_TOKEN }}
           PUBLISH_RUNTIME: ${{ inputs.push_runtime }}
           PUBLISH_FRONTEND: ${{ inputs.push_frontend }}
@@ -331,14 +349,10 @@ jobs:
           RUNTIME_ID: ${{ steps.runtime.outputs.image_id }}
         run: |
           set -euo pipefail
-          if [[ -z "$GHCR_RELAY_PUSH_TOKEN" ]]; then
-            echo "::error::GHCR_RELAY_PUSH_TOKEN must be configured for relay publication"
-            exit 1
-          fi
           engine=$(jq -er '.engine_image + "@" + .engine_digest' release-infra/container/ppu/ppu15-inputs.json)
           handoff="$WORK/ppu15-runtime/relay-handoff.json"
           args=(--base-ref "$engine" --crane-bin "$WORK/bin/crane" --handoff-out "$handoff"
-            --relay-ref "ghcr.io/goodputai/acr-relay-delta:$GITHUB_RUN_ID-$REVISION"
+            --relay-ref "ghcr.io/goodputai/acr-relay-delta:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$REVISION"
             --github-run-url "$GITHUB_RUN_URL")
           if [[ "$PUBLISH_RUNTIME" == true ]]; then
             args+=(--local-runtime-ref "$RUNTIME_IMAGE" --runtime-image-id "$RUNTIME_ID"
@@ -375,7 +389,6 @@ jobs:
           WAIT_MINUTES: ${{ inputs.relay_wait_minutes }}
         run: |
           set -euo pipefail
-          [[ "$WAIT_MINUTES" =~ ^[1-9][0-9]*$ ]]
           export TMPDIR="$WORK/relay-tmp"
           python3 ciw/ci/acr_relay.py wait-and-cleanup \
             --crane-bin "$WORK/bin/crane" \

@@ -1,4 +1,7 @@
+from contextlib import redirect_stderr
+import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,8 +15,12 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
-from ci import acr_relay
+try:
+    from ci import acr_relay
+except ModuleNotFoundError:
+    import acr_relay
 
 
 SCRIPT = Path(acr_relay.__file__)
@@ -85,6 +92,161 @@ class WhiteoutTests(unittest.TestCase):
             with self.assertRaisesRegex(acr_relay.RelayError, "layerdb diff mismatch"):
                 acr_relay.collect_overlay_layers(root, [base, delta], 1, root)
 
+    def test_user_overlay_opaque_xattr_writes_whiteout(self):
+        with tempfile.TemporaryDirectory(prefix="acr-relay-user-opaque-") as folder:
+            root = Path(folder) / "diff"
+            opaque = root / "opaque"
+            opaque.mkdir(parents=True)
+            try:
+                os.setxattr(opaque, "user.overlay.opaque", b"y")
+            except OSError as exc:
+                if exc.errno != errno.EOPNOTSUPP:
+                    raise
+                self.skipTest("filesystem does not support user xattrs")
+            output = Path(folder) / "layer.tar.gz"
+            acr_relay.pack_overlay_diff_to_targz(root, output)
+            with tarfile.open(output) as tar:
+                self.assertEqual(0, tar.getmember("opaque/.wh..wh..opq").size)
+                self.assertNotIn("SCHILY.xattr.user.overlay.opaque", tar.getmember("opaque").pax_headers)
+
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="acr-relay-commands-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def commands(self, *, crane="crane", timeout=5):
+        return acr_relay.Commands(SimpleNamespace(crane_bin=crane, insecure=True,
+                                                  timeout=timeout, max_retries=1,
+                                                  retry_backoff=0))
+
+    def wrapper(self, name, script):
+        path = self.root / name
+        path.write_text(f"#!{sys.executable}\n{script}")
+        path.chmod(0o700)
+        return str(path)
+
+    def test_authenticated_isolates_config_and_stdin(self):
+        crane = shutil.which("crane")
+        if not crane:
+            self.skipTest("crane v0.20.2 is required to inspect its Docker config")
+        trace = self.root / "auth-trace.json"
+        marker = "synthetic-test-password"
+        wrapper = self.wrapper("crane-auth", f"""
+import json
+import os
+from pathlib import Path
+import sys
+password = sys.stdin.buffer.read()
+Path({str(trace)!r}).write_text(json.dumps({{
+    "directory": os.environ["DOCKER_CONFIG"],
+    "env_names": sorted(set({acr_relay.REGISTRY_ENV!r}) & os.environ.keys()),
+    "password_on_stdin": password == {marker.encode() + bytes([10])!r},
+    "password_in_argv": any({marker!r} in arg for arg in sys.argv),
+    "stdin_flag": "--password-stdin" in sys.argv,
+}}))
+import subprocess
+sys.exit(subprocess.run([{crane!r}, *sys.argv[1:]], input=password, check=False).returncode)
+""")
+        fixture = dict.fromkeys(acr_relay.REGISTRY_ENV, "synthetic-env")
+        fixture["ACR_REGISTRY_PASSWORD"] = marker
+        with mock.patch.dict(os.environ, fixture):
+            commands = self.commands(crane=wrapper)
+            with commands.authenticated("127.0.0.1:1/org/image:test", "ACR_REGISTRY_USERNAME",
+                                        "ACR_REGISTRY_PASSWORD") as scoped:
+                data = json.loads(trace.read_text())
+                path = Path(scoped.env["DOCKER_CONFIG"])
+                self.assertEqual(path, Path(data["directory"]))
+                self.assertEqual(0o700, stat.S_IMODE(path.stat().st_mode))
+                self.assertEqual(0o600, stat.S_IMODE((path / "config.json").stat().st_mode))
+                self.assertEqual([], data["env_names"])
+                self.assertTrue(data["stdin_flag"])
+                self.assertTrue(data["password_on_stdin"])
+                self.assertFalse(data["password_in_argv"])
+            self.assertFalse(path.exists())
+
+    def test_authenticated_redacts_failed_login_and_cleans_config(self):
+        trace = self.root / "failed-auth-path"
+        wrapper = self.wrapper("crane-auth-fail", f"""
+import os
+import sys
+from pathlib import Path
+Path({str(trace)!r}).write_text(os.environ["DOCKER_CONFIG"])
+print(sys.stdin.read(), file=sys.stderr)
+sys.exit(17)
+""")
+        environment = {"ACR_REGISTRY_USERNAME": "fixture", "ACR_REGISTRY_PASSWORD": "synthetic-sensitive-marker"}
+        log = io.StringIO()
+        with mock.patch.dict(os.environ, environment), redirect_stderr(log):
+            with self.assertRaisesRegex(acr_relay.CommandError, "registry login: exit 17") as failure:
+                with self.commands(crane=wrapper).authenticated("127.0.0.1:1/org/image:test",
+                        "ACR_REGISTRY_USERNAME", "ACR_REGISTRY_PASSWORD"):
+                    self.fail("failed login yielded a credentials context")
+        self.assertNotIn("synthetic-sensitive-marker", str(failure.exception) + log.getvalue())
+        self.assertNotIn("stderr", failure.exception.result)
+        self.assertFalse(Path(trace.read_text()).exists())
+
+    def test_authenticated_rejects_a_username_without_its_password(self):
+        for user, token in (("ACR_REGISTRY_USERNAME", "ACR_REGISTRY_PASSWORD"),
+                            ("GHCR_RELAY_USERNAME", "GHCR_RELAY_PUSH_TOKEN")):
+            with self.subTest(user=user), mock.patch.dict(os.environ, {user: "fixture", token: ""}):
+                with self.assertRaisesRegex(acr_relay.RelayError, "must be set together"):
+                    with self.commands().authenticated("127.0.0.1:1/org/image:test", user, token):
+                        self.fail("incomplete login yielded a credentials context")
+
+    def test_check_target_and_keep_fail_closed_on_non404(self):
+        for code in (401, 403, 500):
+            # Even a misleading registry error-body code does not convert a non-404 to a miss.
+            message = f"Error: GET registry/v2/org/image/manifests/test: unexpected status code {code}: MANIFEST_UNKNOWN:"
+            with self.subTest(code=code):
+                trace = self.root / "commands"
+                trace.unlink(missing_ok=True)
+                wrapper = self.wrapper("crane-http", f"""
+from pathlib import Path
+import sys
+with Path({str(trace)!r}).open("a") as log:
+    log.write(sys.argv[2] + "\\n")
+print({message!r}, file=sys.stderr)
+sys.exit(1)
+""")
+                commands = self.commands(crane=wrapper)
+                with self.assertRaisesRegex(acr_relay.RelayError, "cannot establish target tag absence"):
+                    acr_relay.check_target(commands, "127.0.0.1:1/org/image:test", allow_existing=True)
+                with self.assertRaisesRegex(acr_relay.RelayError, "cannot establish target tag absence"):
+                    acr_relay.ensure_keep(commands, "127.0.0.1:1/org/image:test", self.root)
+                self.assertEqual(["digest", "digest"], trace.read_text().splitlines())
+
+    def test_version_tags_tolerate_nulls(self):
+        for metadata in (None, {"container": None}, {"container": {"tags": None}}):
+            with self.subTest(metadata=metadata):
+                self.assertEqual([], acr_relay.version_tags({"metadata": metadata}))
+
+    def test_timeout_reaps_process_group(self):
+        pidfile = self.root / "child.pid"
+        command = (
+            "from pathlib import Path\n"
+            "import subprocess, sys\n"
+            'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])\n'
+            f"Path({str(pidfile)!r}).write_text(str(child.pid))\n"
+            "child.wait()\n"
+        )
+        with self.assertRaisesRegex(acr_relay.CommandError, "timeout after"):
+            self.commands(timeout=0.5).run([sys.executable, "-c", command], "test process group")
+        child = Path(f"/proc/{pidfile.read_text()}/stat")
+        # A killed orphan can briefly remain a zombie while its parent is reaped.
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            try:
+                status = child.read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            if not status or status.rsplit(")", 1)[1].split()[0] in ("Z", "X"):
+                return
+            time.sleep(0.02)
+        self.fail("timed-out command left a live child")
+
 
 class RelayTests(unittest.TestCase):
     def setUp(self):
@@ -101,13 +263,14 @@ class RelayTests(unittest.TestCase):
                     {"GH_TOKEN", "GITHUB_TOKEN", "REGISTRY_AUTH_FILE", "XDG_RUNTIME_DIR"}}
         self.env.update(DOCKER_CONFIG=str(docker_config), NO_PROXY="127.0.0.1,localhost",
                         no_proxy="127.0.0.1,localhost")
-        self.assertEqual(b"0.20.2", self.external([self.crane, "version"]).strip().removeprefix(b"v"))
+        self.assertEqual(b"0.20.2", self.external([self.crane, "version"]).strip().lstrip(b"v"))
         self.acr = self.registry("acr")
         self.ghcr = self.registry("ghcr")
         self.base = f"{self.acr}/goodputai/sglang:test"
         self.runtime = f"{self.acr}/goodputai/dynamo-sglang-runtime:test"
         self.frontend = f"{self.acr}/goodputai/dynamo-frontend:test"
         self.relay = f"{self.ghcr}/goodputai/acr-relay-delta:test"
+        self.keep = f"{self.ghcr}/goodputai/acr-relay-delta:keep"
         self.handoff = self.root / "relay-handoff.json"
         self.runtime_receipt = self.root / "runtime-published.json"
         self.frontend_receipt = self.root / "frontend-published.json"
@@ -126,6 +289,9 @@ if route == '/orgs/goodputai/packages/container/acr-relay-delta/versions?per_pag
     print(json.dumps([versions]))
 elif route == '/orgs/goodputai/packages/container/acr-relay-delta/versions/17':
     assert sys.argv[2:4] == ['-X', 'DELETE']
+    if len(versions) <= 1:
+        print('HTTP 400 You cannot delete the last version of a package', file=sys.stderr)
+        sys.exit(1)
     path.write_text(json.dumps([v for v in versions if v['id'] != 17]))
 else:
     sys.exit(22)
@@ -230,17 +396,22 @@ else:
         self.assertNotEqual(0, result.returncode, result.stdout)
         return result.stderr
 
-    def stage1(self, *, runtime=True, frontend=False):
+    def keep_digest(self):
+        return self.run_crane('digest', self.keep).decode().strip()
+
+    def stage1(self, *, runtime=True, frontend=False, crane=None):
         args = ["stage1-push-delta", "--base-ref", self.base, "--base-diff-ids-json", str(self.base_diff_path),
                 "--relay-ref", self.relay, "--handoff-out", str(self.handoff),
                 "--github-run-url", "https://example.test/run"]
         for layer in self.delta:
             args += ["--delta-tar", str(layer)]
         args += (self.runtime_flags if runtime else []) + (self.frontend_flags if frontend else [])
-        self.cli(args)
+        self.cli(args, crane=crane)
         handoff = json.loads(self.handoff.read_bytes())
-        self.versions.write_text(json.dumps([{"id": 17, "name": handoff["relay_digest"],
-                                               "metadata": {"container": {"tags": ["test"]}}}]))
+        self.versions.write_text(json.dumps([
+            {"id": 17, "name": handoff["relay_digest"], "metadata": {"container": {"tags": ["test"]}}},
+            {"id": 18, "name": self.keep_digest(), "metadata": {"container": {"tags": ["keep"]}}},
+        ]))
         return handoff
 
     def stage2(self, *extra, **kwargs):
@@ -284,8 +455,16 @@ else:
             self.assertIn("opaque/.wh..wh..opq", archive.getnames())
         self.assertEqual(output["runtime"], json.loads(self.runtime_receipt.read_bytes()))
         self.assertEqual(output["frontend"], json.loads(self.frontend_receipt.read_bytes()))
+        keep_manifest = json.loads(self.run_crane("manifest", self.keep))
+        layer, = keep_manifest["layers"]
+        self.assertLessEqual(layer["size"], 64)
+        keep_blob = self.run_crane("blob", f"{acr_relay.repository(self.keep)}@{layer['digest']}")
+        self.assertEqual(0, int.from_bytes(keep_blob[4:8], "little"))
+        with tarfile.open(fileobj=io.BytesIO(keep_blob), mode="r:gz") as sentinel:
+            self.assertEqual([], sentinel.getmembers())
         self.assertTrue(self.cleanup("--verify-acr-ref", self.runtime, "--verify-frontend-acr-ref", self.frontend)["deleted"])
-        self.assertEqual([], json.loads(self.versions.read_bytes()))
+        self.assertEqual([self.keep_digest()], [version["name"] for version in json.loads(self.versions.read_bytes())])
+        self.assertFalse(self.cleanup()["deleted"])
 
     def test_frontend_only_keeps_existing_runtime_tag(self):
         self.run_crane("copy", self.base, self.runtime)
@@ -302,7 +481,7 @@ else:
                   "--runtime-receipt-out", str(self.runtime_receipt), "--frontend-receipt-out", str(waited)])
         self.assertFalse(self.runtime_receipt.exists())
         self.assertEqual(output["frontend"]["image_id"], json.loads(waited.read_bytes())["image_id"])
-        self.assertEqual([], json.loads(self.versions.read_bytes()))
+        self.assertEqual([18], [version["id"] for version in json.loads(self.versions.read_bytes())])
 
     def blackhole(self):
         script, counter = self.root / "crane-blackhole", self.root / "mutate-attempts"
@@ -346,7 +525,7 @@ os.execv({self.crane!r}, [{self.crane!r}, *args])
         self.assertEqual("1", counter.read_text())
         self.assertFalse(self.runtime_receipt.exists())
         self.assertIn("ACR cleanup guard", self.cleanup("--verify-acr-ref", self.runtime, ok=False))
-        self.assertEqual(1, len(json.loads(self.versions.read_bytes())))
+        self.assertEqual(2, len(json.loads(self.versions.read_bytes())))
 
     def test_stage2_immutable_target_guard(self):
         self.stage1()
@@ -356,6 +535,72 @@ os.execv({self.crane!r}, [{self.crane!r}, *args])
         self.assertIn("immutable target already exists", error)
         self.assertEqual(previous, self.run_crane("digest", self.runtime))
         self.assertFalse(self.runtime_receipt.exists())
+
+    def test_cleanup_last_version_reports_missing_keep_sentinel(self):
+        handoff = self.stage1()
+        # Simulate a package whose sentinel was deleted separately.
+        versions = json.loads(self.versions.read_bytes())
+        self.versions.write_text(json.dumps([version for version in versions if version["id"] == 17]))
+        error = self.cli(["cleanup-ghcr", "--relay-ref", self.relay,
+                          "--relay-digest", handoff["relay_digest"], "--gh-bin", str(self.gh)], ok=False)
+        self.assertIn("HTTP 400", error)
+        self.assertIn("missing :keep sentinel", error)
+        self.assertEqual(1, len(json.loads(self.versions.read_bytes())))
+
+    def test_keep_tag_is_reserved_for_push_and_cleanup(self):
+        error = self.cli(["stage1-push-delta", "--base-ref", self.base,
+                          "--relay-ref", self.keep, "--handoff-out", str(self.handoff)], ok=False)
+        self.assertIn(":keep is reserved", error)
+        self.stage1()
+        for ref in (self.keep, self.relay):
+            with self.subTest(ref=ref):
+                error = self.cli(["cleanup-ghcr", "--relay-ref", ref,
+                                  "--relay-digest", self.keep_digest(), "--gh-bin", str(self.gh)], ok=False)
+                self.assertIn("refusing to delete the GHCR :keep sentinel", error)
+        self.assertEqual(2, len(json.loads(self.versions.read_bytes())))
+
+    def test_stage1_existing_keep_skips_sentinel_upload(self):
+        self.stage1()
+        initial = self.keep_digest()
+        script = self.root / "no-keep-overwrite"
+        self.executable(script, f"""#!{sys.executable}
+import os
+import sys
+args = sys.argv[1:]
+if "append" in args and {self.keep!r} in args:
+    sys.exit("stage1 attempted to overwrite :keep")
+os.execv({self.crane!r}, [{self.crane!r}, *args])
+""")
+        self.stage1(crane=str(script))
+        self.assertEqual(initial, self.keep_digest())
+
+    def test_wrong_existing_target_blocks_cleanup_and_allow_existing(self):
+        self.stage1()
+        self.run_crane("copy", self.base, self.runtime)
+        previous = self.run_crane("digest", self.runtime)
+        self.assertIn("ACR cleanup guard", self.cleanup("--verify-acr-ref", self.runtime, ok=False))
+        self.assertIn("registry rootfs diff IDs do not match", self.stage2("--allow-existing", ok=False))
+        self.assertEqual(previous, self.run_crane("digest", self.runtime))
+        self.assertFalse(self.runtime_receipt.exists())
+        self.assertEqual(2, len(json.loads(self.versions.read_bytes())))
+
+    def test_stage2_rejects_corrupted_delta_blob(self):
+        handoff = self.stage1()
+        blob = "@" + handoff["layers"][0]["digest"]
+        script = self.root / "crane-corrupt"
+        self.executable(script, f"""#!{sys.executable}
+import gzip
+import os
+import sys
+args = sys.argv[1:]
+if 'blob' in args and args[-1].endswith({blob!r}):
+    sys.stdout.buffer.write(gzip.compress(b'tampered data', mtime=0))
+    sys.exit(0)
+os.execv({self.crane!r}, [{self.crane!r}, *args])
+""")
+        self.assertIn("downloaded delta integrity mismatch at index 0", self.stage2(crane=str(script), ok=False))
+        self.assertFalse(self.runtime_receipt.exists())
+        self.assertEqual(2, len(json.loads(self.versions.read_bytes())))
 
 
 if __name__ == "__main__":
