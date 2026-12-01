@@ -28,8 +28,6 @@ env:
 jobs:
   contract-test:
     runs-on: ubuntu-latest
-    outputs:
-      engine_ready: ${{ steps.locks.outputs.ready }}
     steps:
       - name: Validate source input
         env:
@@ -52,18 +50,16 @@ jobs:
       - run: python3 -m unittest discover -s test/manual/ppu -p 'test_*.py' -v
       - name: Verify complete source and JIT lock
         run: python3 python/sglang/_build/ppu/check_build_inputs.py
-      - name: Resolve publication eligibility
-        id: locks
+      - name: Verify publication eligibility
         run: |
+          set -euo pipefail
           . docker/ppu15-0.5.21-image.env
-          if [[ "$RUNTIME_LOCKS_FINALIZED" != true ]]; then
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          else
-            if [[ -n "${DEEP_GEMM_CACHE_DIGEST:-}" ]]; then
-              [[ "$DEEP_GEMM_CACHE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-            fi
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          fi
+          [[ "$RUNTIME_LOCKS_FINALIZED" == true ]] || {
+            echo 'Engine refused: runtime lock qualification is pending.' >&2; exit 1;
+          }
+          [[ -z "${DEEP_GEMM_CACHE_DIGEST:-}" ]] || {
+            echo 'Engine refused: baked DeepGEMM cache is disabled; DEEP_GEMM_CACHE_DIGEST must be empty.' >&2; exit 1;
+          }
 
   build-engine:
     needs: contract-test
@@ -132,6 +128,9 @@ jobs:
           [[ -z "$(git status --porcelain)" ]]
           mode=engine
           [[ "$RUNTIME_LOCKS_FINALIZED" == true ]] || { echo 'Engine refused: runtime lock qualification is pending.' >&2; exit 1; }
+          [[ -z "${DEEP_GEMM_CACHE_DIGEST:-}" ]] || {
+            echo 'Engine refused: baked DeepGEMM cache is disabled; DEEP_GEMM_CACHE_DIGEST must be empty.' >&2; exit 1;
+          }
           generate_runtime_locks=0
           epoch="$(git show -s --format=%ct "$SGLANG_SOURCE_COMMIT")"
           tag="$(python3 python/sglang/_build/ppu/image_identity.py --source-commit "$SGLANG_SOURCE_COMMIT" --commit-epoch "$epoch" --tag-prefix "$TAG_PREFIX")"
@@ -161,12 +160,11 @@ jobs:
           "${runtime[@]}" build --network=none --ignorefile docker/ppu15-0.5.21-engine.Dockerfile.dockerignore --format oci --timestamp "$epoch" --pull=never \
             --target "$mode" -f docker/ppu15-0.5.21-engine.Dockerfile \
             --build-arg BASE_IMAGE="$BASE_IMAGE" --build-arg BASE_DIGEST="$BASE_DIGEST" \
-            --build-arg DEEP_GEMM_CACHE_IMAGE="${DEEP_GEMM_CACHE_IMAGE:-}" --build-arg DEEP_GEMM_CACHE_DIGEST="${DEEP_GEMM_CACHE_DIGEST:-}" \
             --build-arg SOURCE_COMMIT="$SGLANG_SOURCE_COMMIT" --build-arg IMAGE_TAG="$tag" \
             --build-arg GENERATE_RUNTIME_LOCKS="$generate_runtime_locks" \
             -t "localhost/ppu15-engine:$tag" .
           df -h / /build
-          gates=(--profile m890p --require-serving-import)
+          gates=(--profile m890p --require-serving-import --require-finalized-locks)
           "${runtime[@]}" run --network none --entrypoint python3 "localhost/ppu15-engine:$tag" /usr/local/lib/python3.12/site-packages/sglang/_build/ppu/runtime_contract.py "${gates[@]}" > carrier-contract.json
           # Exercise CPU-tensor fixtures using the qualified PPU platform ABI.
           # Native kernels still require the separate reserved-node campaign.
