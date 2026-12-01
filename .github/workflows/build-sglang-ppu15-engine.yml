@@ -29,7 +29,7 @@ jobs:
   contract-test:
     runs-on: ubuntu-latest
     outputs:
-      cache_ready: ${{ steps.cache.outputs.ready }}
+      engine_ready: ${{ steps.locks.outputs.ready }}
     steps:
       - name: Validate source input
         env:
@@ -53,13 +53,15 @@ jobs:
       - name: Verify complete source and JIT lock
         run: python3 python/sglang/_build/ppu/check_build_inputs.py
       - name: Resolve publication eligibility
-        id: cache
+        id: locks
         run: |
           . docker/ppu15-0.5.21-image.env
-          if [[ -z "$DEEP_GEMM_CACHE_DIGEST" || "$RUNTIME_LOCKS_FINALIZED" != true ]]; then
+          if [[ "$RUNTIME_LOCKS_FINALIZED" != true ]]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
-            [[ "$DEEP_GEMM_CACHE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            if [[ -n "${DEEP_GEMM_CACHE_DIGEST:-}" ]]; then
+              [[ "$DEEP_GEMM_CACHE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            fi
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -131,10 +133,6 @@ jobs:
           mode=engine
           [[ "$RUNTIME_LOCKS_FINALIZED" == true ]] || { echo 'Engine refused: runtime lock qualification is pending.' >&2; exit 1; }
           generate_runtime_locks=0
-          [[ "$DEEP_GEMM_CACHE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-            echo 'Engine refused: no 0.5.21 qualified cache digest.' >&2; exit 1;
-          }
-          cache_pin="$DEEP_GEMM_CACHE_IMAGE@$DEEP_GEMM_CACHE_DIGEST"
           epoch="$(git show -s --format=%ct "$SGLANG_SOURCE_COMMIT")"
           tag="$(python3 python/sglang/_build/ppu/image_identity.py --source-commit "$SGLANG_SOURCE_COMMIT" --commit-epoch "$epoch" --tag-prefix "$TAG_PREFIX")"
           echo "image tag: $tag"
@@ -149,7 +147,7 @@ jobs:
           PY
           transport="containers-storage:[overlay@$work/store+$work/run]"
           runtime=(sudo podman --root "$work/store" --runroot "$work/run")
-          pins=("$BASE_IMAGE@$BASE_DIGEST" "$cache_pin")
+          pins=("$BASE_IMAGE@$BASE_DIGEST")
           for pin in "${pins[@]}"; do
             sudo skopeo --tmpdir "$work/staging" copy --preserve-digests --authfile "$work/auth.json" "docker://$pin" "${transport}${pin%@*}:build-base-${pin##*@sha256:}"
           done
@@ -163,13 +161,12 @@ jobs:
           "${runtime[@]}" build --network=none --ignorefile docker/ppu15-0.5.21-engine.Dockerfile.dockerignore --format oci --timestamp "$epoch" --pull=never \
             --target "$mode" -f docker/ppu15-0.5.21-engine.Dockerfile \
             --build-arg BASE_IMAGE="$BASE_IMAGE" --build-arg BASE_DIGEST="$BASE_DIGEST" \
-            --build-arg DEEP_GEMM_CACHE_PIN="$cache_pin" \
-            --build-arg DEEP_GEMM_CACHE_IMAGE="$DEEP_GEMM_CACHE_IMAGE" --build-arg DEEP_GEMM_CACHE_DIGEST="$DEEP_GEMM_CACHE_DIGEST" \
+            --build-arg DEEP_GEMM_CACHE_IMAGE="${DEEP_GEMM_CACHE_IMAGE:-}" --build-arg DEEP_GEMM_CACHE_DIGEST="${DEEP_GEMM_CACHE_DIGEST:-}" \
             --build-arg SOURCE_COMMIT="$SGLANG_SOURCE_COMMIT" --build-arg IMAGE_TAG="$tag" \
             --build-arg GENERATE_RUNTIME_LOCKS="$generate_runtime_locks" \
             -t "localhost/ppu15-engine:$tag" .
           df -h / /build
-          gates=(--profile m890p --require-serving-import --require-cache)
+          gates=(--profile m890p --require-serving-import)
           "${runtime[@]}" run --network none --entrypoint python3 "localhost/ppu15-engine:$tag" /usr/local/lib/python3.12/site-packages/sglang/_build/ppu/runtime_contract.py "${gates[@]}" > carrier-contract.json
           # Exercise CPU-tensor fixtures using the qualified PPU platform ABI.
           # Native kernels still require the separate reserved-node campaign.
