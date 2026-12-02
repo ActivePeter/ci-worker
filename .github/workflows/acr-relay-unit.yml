@@ -1,0 +1,61 @@
+name: ACR relay unit tests
+
+on:
+  pull_request:
+    paths:
+      - ci/acr_relay.py
+      - ci/test_acr_relay.py
+      - .github/workflows/build-dynamo-ppu15-image.yml
+      - .github/workflows/acr-relay-unit.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install and verify crane v0.20.2
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d -t acr-relay-XXXX)
+          trap 'rm -rf -- "$temp"' EXIT
+          mkdir -p "$RUNNER_TEMP/acr-relay-bin"
+          curl --fail --silent --show-error --location --max-time 120 \
+            --output "$temp/crane.tar.gz" \
+            https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz
+          echo "c14340087103ba9dadf61d45acd20675490fd0ccbd56ac7901fc1b502137f44b  $temp/crane.tar.gz" | sha256sum --check
+          tar -xzf "$temp/crane.tar.gz" -C "$RUNNER_TEMP/acr-relay-bin" crane
+          ver=$("$RUNNER_TEMP/acr-relay-bin/crane" version)
+          echo "crane version: $ver"
+          test "${ver#v}" = 0.20.2
+          printf '%s\n' "$RUNNER_TEMP/acr-relay-bin" >> "$GITHUB_PATH"
+
+      - name: Run offline relay tests
+        run: python3 -m unittest -v ci/test_acr_relay.py
+
+      - name: Run all ci-worker Python tests
+        run: python3 -m unittest discover -s ci -p 'test_*.py'
+
+      - name: Validate workflow YAML
+        run: |
+          python3 -m venv "$RUNNER_TEMP/yaml-venv"
+          "$RUNNER_TEMP/yaml-venv/bin/python" -m pip install 'PyYAML==6.0.2'
+          "$RUNNER_TEMP/yaml-venv/bin/python" - <<'PY'
+          from pathlib import Path
+
+          import yaml
+
+          workflow_dir = Path(".github/workflows")
+          for name in ("build-dynamo-ppu15-image.yml", "acr-relay-unit.yml"):
+              workflow = yaml.load((workflow_dir / name).read_text(), Loader=yaml.BaseLoader)
+              assert workflow["on"] and workflow["jobs"]
+              assert all(job["steps"] for job in workflow["jobs"].values())
+              print(f"{name}: valid")
+          PY
