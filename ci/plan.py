@@ -18,7 +18,7 @@ TARGET_ENTRY = ".github/ci/public-unit.sh"
 MAX_JOBS = 32
 
 
-def normalize(plan):
+def normalize(plan, *, sglang_bridge=False):
     if plan.get("version") != 1:
         raise ValueError("plan.version must be 1")
     jobs, seen, suites = [], set(), set()
@@ -35,9 +35,10 @@ def normalize(plan):
                     or verification["suite"] in suites or not job.get("shared") or not plan.get("report")):
                 raise ValueError(f"invalid verification plan for {ident!r}")
             suites.add(verification["suite"])
+        timeout = int(job.get("timeout", 20))
         jobs.append({
             "id": ident,
-            "timeout": max(1, min(int(job.get("timeout", 20)), 60)),
+            "timeout": timeout if sglang_bridge else max(1, min(timeout, 60)),
             "python": str(job.get("python", "")),
             "shared": bool(job.get("shared", False)),
             "verification": verification,
@@ -48,6 +49,11 @@ def normalize(plan):
             "pnpm": str(job.get("pnpm", "")),
             "fetch_depth": max(0, int(job.get("fetch_depth", 1))),
         })
+        if sglang_bridge:
+            size = job.get("sglang_partition_size")
+            if timeout < 1 or type(size) is not int or not 1 <= size <= MAX_JOBS:
+                raise ValueError(f"invalid SGLang partition plan for {ident!r}")
+            jobs[-1]["sglang_partition_size"] = size
     if not jobs or len(jobs) > MAX_JOBS:
         raise ValueError(f"plan must declare 1..{MAX_JOBS} jobs")
     if any(job["shared"] for job in jobs) and plan.get("shared") is None:
@@ -82,7 +88,8 @@ def main():
     try:
         text = subprocess.check_output(["bash", str(entry), "plan"], cwd=src, text=True, timeout=120)
         plan = json.loads(text)
-        jobs, report = normalize(plan)
+        sglang_bridge = kind == "legacy" and entry == (ciw / "ci/defaults/sglang.sh").resolve()
+        jobs, report = normalize(plan, sglang_bridge=sglang_bridge)
         shared = normalize_shared(plan)
     except Exception as error:
         print(f"::error::plan failed ({kind} entry {entry}): {error}")
