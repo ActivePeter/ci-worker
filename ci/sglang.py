@@ -192,8 +192,8 @@ def public_expressions():
     }
 
 
-def step_command(step, timeout, workflow_env, expressions):
-    env = os.environ | {
+def step_command(step, timeout, workflow_env, expressions, base_env=None):
+    env = (os.environ if base_env is None else base_env) | {
         key: render(value, expressions)
         for key, value in (workflow_env | step.get("env", {})).items()
     }
@@ -202,6 +202,38 @@ def step_command(step, timeout, workflow_env, expressions):
         "timeout", f"{timeout}m", "bash", "--noprofile", "--norc",
         "-eo", "pipefail", "-c", render(step["run"], expressions),
     ], env, working_dir
+
+
+def _read_lines(path):
+    if not path or not Path(path).is_file():
+        return []
+    return Path(path).read_text(encoding="utf-8").splitlines()
+
+
+def _apply_github_step_files(env, env_file, env_offset, path_file, path_offset):
+    new_paths = [line for line in _read_lines(path_file)[path_offset:] if line]
+    if new_paths:
+        current = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(reversed(new_paths)) + (os.pathsep + current if current else "")
+    lines = _read_lines(env_file)[env_offset:]
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if "<<" in line and ("=" not in line or line.index("<<") < line.index("=")):
+            key, delim = line.split("<<", 1)
+            body = []
+            while i < len(lines) and lines[i] != delim:
+                body.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1
+            if key:
+                env[key] = "\n".join(body)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            if key:
+                env[key] = value
 
 
 def step_enabled(step, expressions):
@@ -218,12 +250,18 @@ def step_enabled(step, expressions):
 
 def setup(steps, workflow_env):
     expressions = public_expressions()
+    base_env = dict(os.environ)
+    env_file = base_env.get("GITHUB_ENV")
+    path_file = base_env.get("GITHUB_PATH")
     for step in steps:
         if step_enabled(step, expressions):
+            env_offset = len(_read_lines(env_file))
+            path_offset = len(_read_lines(path_file))
             command, env, cwd = step_command(
-                step, minutes(step["timeout-minutes"]), workflow_env, expressions
+                step, minutes(step["timeout-minutes"]), workflow_env, expressions, base_env
             )
             subprocess.run(command, env=env, cwd=cwd, check=True)
+            _apply_github_step_files(base_env, env_file, env_offset, path_file, path_offset)
 
 
 def run(suites, step, ident, workflow_env):

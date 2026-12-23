@@ -53,8 +53,13 @@ else
 fi
 
 dispatched=0
+max_dispatches="${MAX_DISPATCHES:-}"
 while read -r ref group; do
   [ -n "$ref" ] || continue
+  if [ -n "$max_dispatches" ] && [ "$dispatched" -ge "$max_dispatches" ]; then
+    echo "stop polling: reached MAX_DISPATCHES=$max_dispatches"
+    break
+  fi
   if ! body=$(get "repos/$REPO/commits/$ref/status"); then
     echo "skip $ref (status fetch failed)"; continue
   fi

@@ -1,8 +1,7 @@
 name: poll-dynamo
 
-# Every 5 minutes: queue run-dynamo-unit for each open non-fork PR head and each
-# protected-branch head of goodputai/dynamo that has no ci/public-worker/dynamo-unit status yet
-# (logic in ci/poll.sh; protected branches come from GitHub, not from here).
+# Every 5 minutes: queue run-dynamo-unit for open non-fork PR heads targeting
+# these active release branches and the branch heads themselves.
 
 on:
   schedule:
@@ -10,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "only poll this ref (empty = open PR heads + protected branches)"
+        description: "only poll this eligible ref (empty = all target release branches and their open PRs)"
         required: false
         default: ""
 
@@ -29,4 +28,7 @@ jobs:
       - name: Queue public unit CI for goodputai/dynamo refs that need it
         env:
           GIE_GIT_TOKEN: ${{ secrets.GIE_GIT_TOKEN }}
-        run: bash ci/poll.sh goodputai/dynamo ci/public-worker/dynamo-unit run-dynamo-unit "${{ github.event.inputs.ref }}"
+          POLL_REF: ${{ github.event.inputs.ref }}
+        run: >-
+          bash ci/poll.sh goodputai/dynamo ci/public-worker/dynamo-unit run-dynamo-unit
+          "$POLL_REF" "release/1.8.0,release/1.6.1,release/shm-1.4.0"

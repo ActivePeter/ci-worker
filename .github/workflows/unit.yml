@@ -183,6 +183,7 @@ jobs:
     timeout-minutes: ${{ inputs.repo == 'goodputai/test' && startsWith(matrix.id, 'nix-cpu-mocker-rust') && 120 || matrix.timeout }}
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
         include: ${{ fromJSON(needs.prepare.outputs.jobs) }}
     env:

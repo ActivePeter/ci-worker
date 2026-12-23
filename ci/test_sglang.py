@@ -1,7 +1,10 @@
 import io
 import json
+import os
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import sglang
@@ -123,3 +126,40 @@ class SGLangBridgeTest(unittest.TestCase):
                 sglang.step_command({"run": "true"}, 1, {"BAD_ENV": value}, {})
         _, env, _ = sglang.step_command({"run": "true"}, 1, {"A": 7, "B": False, "C": "text"}, {})
         self.assertEqual([env[key] for key in ("A", "B", "C")], ["7", "false", "text"])
+
+    def test_setup_propagates_github_env_and_path_across_steps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gh_env = Path(directory) / "github_env"
+            gh_path = Path(directory) / "github_path"
+            gh_env.write_text("", encoding="utf-8")
+            gh_path.write_text("", encoding="utf-8")
+            seen = []
+
+            def fake_run(cmd, env, cwd, check):
+                seen.append(dict(env))
+                if len(seen) == 1:
+                    gh_env.write_text("RUSTUP_TOOLCHAIN=1.92\n", encoding="utf-8")
+                    gh_path.write_text("/opt/cargo/bin\n", encoding="utf-8")
+
+            steps = [
+                {
+                    "name": "Install protoc + Rust toolchain",
+                    "if": "${{ steps.rust_ext.outputs.hit != 'true' }}",
+                    "timeout-minutes": 10,
+                    "run": "bash scripts/ci/utils/install_rust_protoc.sh",
+                },
+                {
+                    "name": "Install dependencies",
+                    "timeout-minutes": 20,
+                    "run": 'uv pip install -e "python[dev]"',
+                },
+            ]
+            with patch.dict(
+                os.environ,
+                {"GITHUB_ENV": str(gh_env), "GITHUB_PATH": str(gh_path), "PATH": "/usr/bin"},
+            ):
+                with patch.object(sglang.subprocess, "run", side_effect=fake_run):
+                    sglang.setup(steps, {})
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[1]["RUSTUP_TOOLCHAIN"], "1.92")
+            self.assertTrue(seen[1]["PATH"].startswith("/opt/cargo/bin" + os.pathsep))

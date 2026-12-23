@@ -47,6 +47,30 @@ done
             self.assertIn('queue retained branch-bad-pr', result.stdout)
             self.assertIn('dispatched=2', result.stdout)
 
+    def test_max_dispatches_caps_burst_per_poll(self):
+        with tempfile.TemporaryDirectory() as directory:
+            curl = Path(directory) / 'curl'
+            curl.write_text("""#!/bin/sh
+for arg; do
+    case "$arg" in
+        */branches/b1) echo '{"name":"b1","commit":{"sha":"sha1"}}'; exit ;;
+        */branches/b2) echo '{"name":"b2","commit":{"sha":"sha2"}}'; exit ;;
+        *base=b1*|*base=b2*) echo '[]'; exit ;;
+        */commits/*/status) echo '{"statuses":[]}'; exit ;;
+    esac
+done
+""")
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=directory + ':' + os.environ['PATH'],
+                       GIE_GIT_TOKEN='test-token', MAX_DISPATCHES='1')
+            result = subprocess.run(
+                ['bash', str(POLL.resolve()), 'example/target', 'test/context', 'run-test',
+                 '', 'b1,b2'], env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('reached MAX_DISPATCHES=1', result.stdout)
+            self.assertIn('dispatched=1', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
