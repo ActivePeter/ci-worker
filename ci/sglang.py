@@ -32,6 +32,7 @@ SKIPPED_BEFORE_RUN = {
     },
     "check-pr-test-health": {(None, None, "./.github/actions/check-pr-test-health")},
     "check-maintenance": {(None, None, "./.github/actions/check-maintenance")},
+    # Skipped here: rust-cache is re-applied by unit.yml from the plan fields.
     "Rust 工件和缓存": {
         ("Download prebuilt Rust extensions", "rust_ext", "actions/download-artifact@v4"),
         (None, "rust_ext", "./.github/actions/download-rust-ext"),
@@ -149,6 +150,28 @@ def stage_steps(stage):
     return installs, test
 
 
+def rust_cache_config(stage):
+    steps = [step for step in stage["steps"] if step.get("uses") == "Swatinem/rust-cache@v2"]
+    if not steps:
+        return None
+    if len(steps) != 1:
+        raise ValueError("expected at most one Swatinem/rust-cache@v2 step in the SGLang CPU stage")
+    options = steps[0].get("with")
+    if not isinstance(options, dict):
+        raise ValueError("SGLang rust-cache step must declare workspaces and shared-key")
+    workspace, key = options.get("workspaces"), options.get("shared-key")
+    if not isinstance(workspace, str) or not isinstance(key, str):
+        raise ValueError("SGLang rust-cache workspaces and shared-key must be strings")
+    workspace, key = workspace.strip(), key.strip()
+    if (not workspace or "${{" in workspace or "\\" in workspace
+            or any(part in ("", ".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", part)
+                   for part in workspace.split("/"))):
+        raise ValueError(f"invalid SGLang rust-cache workspaces {workspace!r}")
+    if "${{" in key or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", key):
+        raise ValueError(f"invalid SGLang rust-cache shared-key {key!r}")
+    return f"src/{workspace}", key
+
+
 def plan(stage, suites):
     setup = [
         step["with"]["python-version"] for step in stage["steps"]
@@ -158,6 +181,7 @@ def plan(stage, suites):
         raise ValueError("expected one literal Python version in the SGLang CPU stage")
     timeout = minutes(stage["timeout-minutes"])
     layout = partitions()
+    cache, saved = rust_cache_config(stage), set()
     jobs = []
     for suite in suites:
         size, indices = layout[suite]["size"], layout[suite]["arr"]
@@ -167,11 +191,17 @@ def plan(stage, suites):
             raise ValueError(f"SGLang CPU plan exceeds MAX_JOBS={MAX_JOBS}")
         if indices != list(range(size)):
             raise ValueError(f"invalid partition indices for SGLang CPU suite {suite}")
-        jobs.extend(
-            {"id": f"{suite}-p{index}", "python": setup[0], "timeout": timeout,
-             "sglang_partition_size": size}
-            for index in indices
-        )
+        for index in indices:
+            job = {"id": f"{suite}-p{index}", "python": setup[0], "timeout": timeout,
+                   "sglang_partition_size": size}
+            if cache:
+                workspace, key = cache
+                save = index == 0 and key not in saved
+                if save:
+                    saved.add(key)
+                job.update(rust_cache=True, rust_workspace=workspace,
+                           rust_cache_key=key, rust_cache_save=save)
+            jobs.append(job)
     print(json.dumps({"version": 1, "jobs": jobs, "report": False}))
 
 

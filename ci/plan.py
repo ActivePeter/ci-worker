@@ -18,6 +18,22 @@ TARGET_ENTRY = ".github/ci/public-unit.sh"
 MAX_JOBS = 32
 
 
+def rust_workspace(value):
+    if not isinstance(value, str):
+        raise ValueError(f"invalid rust_workspace {value!r}")
+    parts = value.split("/")
+    if parts[0] != "src" or any(
+            part in ("", ".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", part) for part in parts):
+        raise ValueError(f"invalid rust_workspace {value!r}")
+    return value
+
+
+def rust_cache_key(value):
+    if not isinstance(value, str) or (value and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", value)):
+        raise ValueError(f"invalid rust_cache_key {value!r}")
+    return value
+
+
 def normalize(plan, *, sglang_bridge=False):
     if plan.get("version") != 1:
         raise ValueError("plan.version must be 1")
@@ -43,6 +59,9 @@ def normalize(plan, *, sglang_bridge=False):
             "shared": bool(job.get("shared", False)),
             "verification": verification,
             "rust_cache": bool(job.get("rust_cache", False)),
+            "rust_workspace": rust_workspace(job.get("rust_workspace", "src")),
+            "rust_cache_key": rust_cache_key(job.get("rust_cache_key", "")),
+            "rust_cache_save": bool(job.get("rust_cache_save", True)),
             "go": bool(job.get("go", False)),
             "go_version": str(job.get("go_version", "")),
             "node": str(job.get("node", "")),

@@ -8,7 +8,8 @@ name: unit
 # Entry script contract (.github/ci/public-unit.sh in the tested SHA; falls back
 # to ci-worker's ci/defaults/<repo>.sh, reported as "legacy default"):
 #   plan        stdout JSON {"version":1,"jobs":[{"id","timeout","python",
-#               "rust_cache","fetch_depth"}...],"report":bool}; no side effects
+#               "rust_cache","rust_workspace","rust_cache_key","rust_cache_save",
+#               "fetch_depth"}...],"report":bool}; no side effects
 #   setup <id>  optional deps; may append to $GITHUB_ENV / $GITHUB_PATH
 #   run <id>    exit 0 = green; extra outputs go to $CI_OUT (uploaded)
 #   report      only if plan.report: every job's $CI_OUT is in $CI_IN/job-<id>/
@@ -277,14 +278,20 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Select Rust toolchain
         if: steps.verified.outputs.skip != 'true' && inputs.test_setup != 'nix' && matrix.rust_cache
-        working-directory: src
-        run: rustup show active-toolchain || rustup show
+        working-directory: ${{ matrix.rust_workspace || 'src' }}
+        run: |
+          rustup show active-toolchain || rustup show
+          if [ -f rust-toolchain.toml ] && [ -z "${RUSTUP_TOOLCHAIN:-}" ]; then
+            tc=$(rustup show active-toolchain | awk '{print $1}')
+            echo "RUSTUP_TOOLCHAIN=$tc" >> "$GITHUB_ENV"
+          fi
       - uses: Swatinem/rust-cache@v2
         if: steps.verified.outputs.skip != 'true' && inputs.test_setup != 'nix' && matrix.rust_cache
         with:
-          workspaces: src
+          workspaces: ${{ matrix.rust_workspace || 'src' }}
           prefix-key: v1-${{ inputs.repo }}
-          shared-key: ${{ matrix.id }}
+          shared-key: ${{ matrix.rust_cache_key || matrix.id }}
+          save-if: ${{ matrix.rust_cache_save }}
           cache-on-failure: true
       - name: Restore verified Nix cache
         if: steps.verified.outputs.skip != 'true' && inputs.repo == 'goodputai/test' && inputs.test_setup == 'nix' && inputs.test_nix_cache && matrix.id != 'fresh-container-lifecycle' && matrix.id != 'fresh-nix-daemon'

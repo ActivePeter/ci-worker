@@ -33,6 +33,55 @@ class SGLangBridgeTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exceeds MAX_JOBS"):
                 sglang.plan(stage, {"cpu": 15})
 
+    def test_plan_reuses_upstream_rust_cache_and_only_first_shard_saves(self):
+        stage = {
+            "timeout-minutes": 240,
+            "steps": [
+                {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
+                {"name": "Rust cache (rust/ workspace)", "uses": "Swatinem/rust-cache@v2",
+                 "with": {"workspaces": "rust", "shared-key": "sglang-grpc-cpu",
+                          "save-if": "${{ matrix.partition == 0 }}"}},
+            ],
+        }
+        layouts = {"cpu": {"size": 2, "arr": [0, 1]}, "cpu-extra": {"size": 2, "arr": [0, 1]}}
+        output = io.StringIO()
+        with patch.object(sglang, "partitions", return_value=layouts), redirect_stdout(output):
+            sglang.plan(stage, {"cpu": 15, "cpu-extra": 21})
+        jobs, _ = normalize(json.loads(output.getvalue()), sglang_bridge=True)
+        self.assertEqual(
+            [(job["id"], job["rust_cache"], job["rust_workspace"], job["rust_cache_key"], job["rust_cache_save"])
+             for job in jobs],
+            [("cpu-p0", True, "src/rust", "sglang-grpc-cpu", True),
+             ("cpu-p1", True, "src/rust", "sglang-grpc-cpu", False),
+             ("cpu-extra-p0", True, "src/rust", "sglang-grpc-cpu", False),
+             ("cpu-extra-p1", True, "src/rust", "sglang-grpc-cpu", False)],
+        )
+
+    def test_plan_without_rust_cache_stays_off_and_rejects_bad_config(self):
+        layouts = {"cpu": {"size": 1, "arr": [0]}}
+        stage = {"timeout-minutes": 240,
+                 "steps": [{"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}}]}
+        output = io.StringIO()
+        with patch.object(sglang, "partitions", return_value=layouts), redirect_stdout(output):
+            sglang.plan(stage, {"cpu": 15})
+        jobs, _ = normalize(json.loads(output.getvalue()), sglang_bridge=True)
+        self.assertFalse(jobs[0]["rust_cache"])
+        cache = {"uses": "Swatinem/rust-cache@v2",
+                 "with": {"workspaces": "rust", "shared-key": "sglang-grpc-cpu"}}
+        bad_cases = (
+            [{**cache, "with": {"workspaces": "../rust", "shared-key": "k"}}],
+            [{**cache, "with": {"workspaces": "/rust", "shared-key": "k"}}],
+            [{**cache, "with": {"workspaces": "rust", "shared-key": "${{ matrix.x }}"}}],
+            [{**cache, "with": {"workspaces": "rust"}}],
+            [cache, cache],
+        )
+        for steps in bad_cases:
+            bad = {"timeout-minutes": 240, "steps": [
+                {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}}, *steps]}
+            with self.subTest(cache=steps), self.assertRaises(ValueError):
+                with patch.object(sglang, "partitions", return_value=layouts):
+                    sglang.plan(bad, {"cpu": 15})
+
     def test_run_retains_upstream_flags_and_distinct_step_timeout(self):
         step = {
             "timeout-minutes": "${{ fromJson(inputs.run_timeout_minutes) }}",

@@ -45,5 +45,29 @@ class SharedPreparation(unittest.TestCase):
                 normalize_shared({"version": 1, "shared": record, "jobs": [{"id": "test"}]})
 
 
+class RustCachePlanFields(unittest.TestCase):
+    def test_defaults_and_custom_rust_cache_fields(self):
+        jobs, _ = normalize({"version": 1, "jobs": [
+            {"id": "plain"},
+            {"id": "rust", "rust_cache": True, "rust_workspace": "src/rust",
+             "rust_cache_key": "sglang-grpc-cpu", "rust_cache_save": False},
+        ]})
+        self.assertEqual((jobs[0]["rust_workspace"], jobs[0]["rust_cache_key"], jobs[0]["rust_cache_save"]),
+                         ("src", "", True))
+        self.assertEqual(
+            {key: jobs[1][key] for key in ("rust_cache", "rust_workspace", "rust_cache_key", "rust_cache_save")},
+            {"rust_cache": True, "rust_workspace": "src/rust",
+             "rust_cache_key": "sglang-grpc-cpu", "rust_cache_save": False},
+        )
+
+    def test_unsafe_rust_cache_fields_are_rejected(self):
+        for workspace in ("../src", "/src", "rust", "src/../x", "src/./x", "src/a b", "src/a;b", ""):
+            with self.subTest(workspace=workspace), self.assertRaises(ValueError):
+                normalize({"version": 1, "jobs": [{"id": "job", "rust_workspace": workspace}]})
+        for key in ("bad key", "../etc", "a" * 65, "${x}"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                normalize({"version": 1, "jobs": [{"id": "job", "rust_cache_key": key}]})
+
+
 if __name__ == "__main__":
     unittest.main()
