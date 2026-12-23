@@ -32,4 +32,4 @@ jobs:
           MAX_DISPATCHES: "2"
         run: >-
           bash ci/poll.sh goodputai/sglang ci/public-worker/sglang-unit run-sglang-unit
-          "$POLL_REF" "ppu15-1.0.0,ppu15-0.5.21,ppu-0.5.17-beta"
+          "$POLL_REF" "ppu15-1.0.0,ppu15-0.5.21"
