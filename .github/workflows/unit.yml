@@ -190,6 +190,7 @@ jobs:
       TEST_UNIT_POISON_HOST: ${{ inputs.test_poison_host && '1' || '0' }}
       CI_ENTRY_KIND: ${{ needs.prepare.outputs.kind }}
       CI_JOB: ${{ matrix.id }}
+      CI_SGLANG_PARTITION_SIZE: ${{ matrix.sglang_partition_size }}
       CI_OUT: ${{ github.workspace }}/.ci-out
       CI_REF_SHA: ${{ needs.prepare.outputs.sha }}
       CI_SHARED: ${{ github.workspace }}/.ci-shared

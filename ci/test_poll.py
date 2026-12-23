@@ -20,6 +20,33 @@ class PollTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('dispatched=0', result.stdout)
 
+    def test_bad_target_branches_do_not_prevent_polling_the_next_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            curl = Path(directory) / 'curl'
+            curl.write_text("""#!/bin/sh
+for arg; do
+    case "$arg" in
+        */branches/missing|*base=bad-pr*) exit 22 ;;
+        */branches/bad-pr) echo '{"name":"bad-pr","commit":{"sha":"retained"}}'; exit ;;
+        */branches/healthy) echo '{"name":"healthy","commit":{"sha":"valid"}}'; exit ;;
+        *base=healthy*) echo '[]'; exit ;;
+        */commits/retained/status|*/commits/valid/status) echo '{"statuses":[]}'; exit ;;
+    esac
+done
+""")
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=directory + ':' + os.environ['PATH'], GIE_GIT_TOKEN='test-token')
+            result = subprocess.run(
+                ['bash', str(POLL.resolve()), 'example/target', 'test/context', 'run-test',
+                 '', 'missing,bad-pr,healthy'], env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('missing (head lookup failed)', result.stderr)
+            self.assertIn('bad-pr (PR lookup failed)', result.stderr)
+            self.assertIn('queue valid branch-healthy', result.stdout)
+            self.assertIn('queue retained branch-bad-pr', result.stdout)
+            self.assertIn('dispatched=2', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
