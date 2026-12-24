@@ -12,6 +12,7 @@ case "$1" in
   {"id": "rcommu", "timeout": 20, "rust_cache": true},
   {"id": "kvbm-lib", "timeout": 25, "rust_cache": true},
   {"id": "kvbm-ipc", "timeout": 25, "rust_cache": true},
+  {"id": "kvbm-logical", "timeout": 25, "rust_cache": true},
   {"id": "python", "timeout": 25, "rust_cache": true, "python": "3.12"}
 ]}
 JSON
@@ -29,6 +30,10 @@ JSON
       kvbm-ipc)
         cargo test --locked --release -p kvbm-host --test confirm_ipc -- --test-threads=1
         cargo test --locked --release -p kvbm-host --test multiprocess -- --test-threads=1
+        ;;
+      kvbm-logical)
+        cargo test --locked -p kvbm-logical -- --test-threads=4
+        cargo test --locked -p kvbm-logical --doc
         ;;
       python)
         python3 -m pip install 'maturin>=1.8,<2' pytest pytest-timeout
