@@ -172,6 +172,83 @@ class DynamoPlanTests(unittest.TestCase):
             self.assertIsNone(plan.normalize_shared(raw))
             self.assertEqual([j["id"] for j in jobs], ["rcommu", *EXPECTED_BASE_JOBS])
 
+    def test_explicit_members_override_exclude_and_glob_exclude_edge_cases(self):
+        # Match Cargo 1.96.1 semantics: explicit members take precedence over exclude.
+        override_cases = [
+            (
+                "exact_exclude",
+                [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical"), ("lib/rcommu-lite", "rcommu-lite")],
+                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical", "lib/rcommu-lite"]\nexclude = ["lib/rcommu-lite"]\n',
+            ),
+            (
+                "parent_dir_exclude",
+                [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical"), ("lib/sub/rcommu-lite", "rcommu-lite")],
+                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical", "lib/sub/rcommu-lite"]\nexclude = ["lib/sub"]\n',
+            ),
+            (
+                "glob_exclude",
+                [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical"), ("lib/rcommu-lite", "rcommu-lite")],
+                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical", "lib/rcommu-lite"]\nexclude = ["lib/*"]\n',
+            ),
+            (
+                "glob_plus_explicit_override",
+                [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical"), ("lib/rcommu-lite", "rcommu-lite")],
+                '[workspace]\nmembers = ["lib/*", "lib/rcommu-lite"]\nexclude = ["lib/rcommu-lite"]\n',
+            ),
+        ]
+        for label, crates, root_toml in override_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for rel, name in crates:
+                    write_crate(root, rel, name)
+                (root / "Cargo.toml").write_text(root_toml, encoding="utf-8")
+                res = self.run_plan(root)
+                self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
+                raw = json.loads(res.stdout)
+                jobs, report = plan.normalize(raw)
+                self.assertIsNone(plan.normalize_shared(raw))
+                self.assertFalse(report)
+                self.assertEqual([j["id"] for j in jobs], ["rcommu", *EXPECTED_BASE_JOBS])
+
+        # Glob matched paths that are all filtered out by exclude -> rc==0, 4 jobs (no rcommu).
+        with self.subTest(case="glob_all_filtered_by_exclude"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_crate(root, "lib/kvbm-host", "kvbm-host")
+            write_crate(root, "lib/kvbm-logical", "kvbm-logical")
+            write_crate(root, "lib/rcommu-lite", "rcommu-lite")
+            (root / "Cargo.toml").write_text(
+                '[workspace]\n'
+                'members = ["lib/kvbm-host", "lib/kvbm-logical", "lib/rcommu-*"]\n'
+                'exclude = ["lib/rcommu-lite"]\n',
+                encoding="utf-8",
+            )
+            res = self.run_plan(root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            raw = json.loads(res.stdout)
+            jobs, report = plan.normalize(raw)
+            self.assertIsNone(plan.normalize_shared(raw))
+            self.assertFalse(report)
+            self.assertEqual([j["id"] for j in jobs], EXPECTED_BASE_JOBS)
+
+        # Unmatched exclude path and glob are permitted (matching Cargo).
+        with self.subTest(case="unmatched_exclude_path_and_glob"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_crate(root, "lib/kvbm-host", "kvbm-host")
+            write_crate(root, "lib/kvbm-logical", "kvbm-logical")
+            (root / "Cargo.toml").write_text(
+                '[workspace]\n'
+                'members = ["lib/kvbm-host", "lib/kvbm-logical"]\n'
+                'exclude = ["lib/missing", "lib/missing-*"]\n',
+                encoding="utf-8",
+            )
+            res = self.run_plan(root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            raw = json.loads(res.stdout)
+            jobs, report = plan.normalize(raw)
+            self.assertIsNone(plan.normalize_shared(raw))
+            self.assertFalse(report)
+            self.assertEqual([j["id"] for j in jobs], EXPECTED_BASE_JOBS)
+
     def test_fail_closed_on_missing_invalid_or_incomplete_workspace(self):
         cases = [
             ("missing_root_manifest", None, [], "failed to load"),
@@ -228,16 +305,16 @@ class DynamoPlanTests(unittest.TestCase):
                 "explicit member missing Cargo.toml",
             ),
             (
-                "explicit_member_excluded_exact",
-                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical", "lib/rcommu-lite"]\nexclude = ["lib/rcommu-lite"]\n',
-                [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical"), ("lib/rcommu-lite", "rcommu-lite")],
-                "explicit member is excluded",
+                "unmatched_glob_member",
+                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical", "lib/nonexistent-*"]\n',
+                [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical")],
+                "workspace member pattern matched nothing",
             ),
             (
-                "explicit_member_excluded_by_parent",
-                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical", "lib/sub/rcommu-lite"]\nexclude = ["lib/sub"]\n',
-                [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical"), ("lib/sub/rcommu-lite", "rcommu-lite")],
-                "explicit member is excluded",
+                "invalid_glob_pattern",
+                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical"]\nexclude = ["lib/**foo"]\n',
+                [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical")],
+                "dynamo plan: invalid workspace pattern",
             ),
         ]
         for label, root_toml, crates, expected_err in cases:
@@ -265,6 +342,23 @@ class DynamoPlanTests(unittest.TestCase):
                 (root / "lib/broken/Cargo.toml").write_text(crate_toml_text, encoding="utf-8")
                 (root / "Cargo.toml").write_text('[workspace]\nmembers = ["lib/*"]\n', encoding="utf-8")
                 self.assert_plan_fails(root, expected_err, label)
+
+        explicit_missing_pkg_cases = [
+            ("explicit_member_empty_manifest", ""),
+            ("explicit_member_virtual_manifest", "[workspace]\nmembers = []\n"),
+        ]
+        for label, crate_toml_text in explicit_missing_pkg_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_crate(root, "lib/kvbm-host", "kvbm-host")
+                write_crate(root, "lib/kvbm-logical", "kvbm-logical")
+                (root / "lib/no-pkg").mkdir(parents=True)
+                (root / "lib/no-pkg/Cargo.toml").write_text(crate_toml_text, encoding="utf-8")
+                (root / "Cargo.toml").write_text(
+                    '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical", "lib/no-pkg"]\n',
+                    encoding="utf-8",
+                )
+                self.assert_plan_fails(root, "invalid [package].name", label)
 
     def test_fail_closed_on_symlink_escapes_and_loops(self):
         with self.subTest(case="dir_symlink_escape_explicit_and_glob"), tempfile.TemporaryDirectory() as tmp:

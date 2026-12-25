@@ -28,7 +28,8 @@ def expand(pat):
     p = pathlib.Path(pat)
     if p.is_absolute() or ".." in p.parts: sys.exit(f"dynamo plan: workspace path not allowed: {pat!r}")
     is_glob = any(c in pat for c in "*?[")
-    paths = sorted(root.glob(pat)) if is_glob else [root / pat]
+    try: paths = sorted(root.glob(pat)) if is_glob else [root / pat]
+    except (OSError, ValueError) as exc: sys.exit(f"dynamo plan: invalid workspace pattern {pat!r}: {exc}")
     return is_glob, [resolve_in_root(item, pat) for item in paths]
 ws = load_toml(root / "Cargo.toml").get("workspace")
 raw_members, raw_exclude = (ws.get("members"), ws.get("exclude", [])) if isinstance(ws, dict) else (None, None)
@@ -40,20 +41,18 @@ excluded = {p for pat in raw_exclude for p in expand(pat)[1]}
 members = set()
 for pat in raw_members:
     is_glob, dirs = expand(pat)
+    if not dirs: sys.exit(f"dynamo plan: workspace member pattern matched nothing: {pat!r}")
     for d in dirs:
-        if any(d == ex or ex in d.parents for ex in excluded):
-            if is_glob: continue
-            sys.exit(f"dynamo plan: explicit member is excluded: {pat!r}")
+        if is_glob and any(d == ex or ex in d.parents for ex in excluded): continue
         crate_toml = d / "Cargo.toml"
         if not (d.is_dir() and (crate_toml.is_file() or crate_toml.is_symlink())):
             if is_glob: continue
             sys.exit(f"dynamo plan: explicit member missing Cargo.toml: {pat!r}")
-        manifest = load_toml(crate_toml)
-        if "package" in manifest:
-            pkg = manifest["package"]
-            if not (isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"]):
-                sys.exit(f"dynamo plan: invalid [package].name in {crate_toml}")
-            members.add(pkg["name"])
+        pkg = load_toml(crate_toml).get("package")
+        if pkg is None and is_glob: continue
+        if not (isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"]):
+            sys.exit(f"dynamo plan: invalid [package].name in {crate_toml}")
+        members.add(pkg["name"])
 missing = [c for c in ("kvbm-host", "kvbm-logical") if c not in members]
 if missing: sys.exit(f"dynamo plan: workspace missing required crates: {', '.join(missing)}")
 jobs = ([{"id": "rcommu", "timeout": 20, "rust_cache": True}] if "rcommu-lite" in members else []) + [
