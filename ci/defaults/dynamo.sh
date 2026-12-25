@@ -24,10 +24,10 @@ def load_toml(path):
         return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         sys.exit(f"dynamo plan: failed to load {path}: {exc}")
-def expand(pat):
+def expand(pat, allow_glob=True):
     p = pathlib.Path(pat)
     if p.is_absolute() or ".." in p.parts: sys.exit(f"dynamo plan: workspace path not allowed: {pat!r}")
-    is_glob = any(c in pat for c in "*?[")
+    is_glob = allow_glob and any(c in pat for c in "*?[")
     try: paths = sorted(root.glob(pat)) if is_glob else [root / pat]
     except (OSError, ValueError) as exc: sys.exit(f"dynamo plan: invalid workspace pattern {pat!r}: {exc}")
     return is_glob, [resolve_in_root(item, pat) for item in paths]
@@ -37,7 +37,7 @@ if not isinstance(raw_members, list) or not raw_members or not all(isinstance(p,
     sys.exit("dynamo plan: Cargo.toml missing non-empty [workspace].members")
 if not isinstance(raw_exclude, list) or not all(isinstance(p, str) and p for p in raw_exclude):
     sys.exit("dynamo plan: Cargo.toml has invalid [workspace].exclude")
-excluded = {p for pat in raw_exclude for p in expand(pat)[1]}
+excluded = {p for pat in raw_exclude for p in expand(pat, False)[1]}
 members = set()
 for pat in raw_members:
     is_glob, dirs = expand(pat)

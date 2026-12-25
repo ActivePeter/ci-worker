@@ -35,7 +35,7 @@ class DynamoPlanTests(unittest.TestCase):
     def assert_plan_fails(self, root: Path, expected_err: str, label: str) -> None:
         res = self.run_plan(root)
         self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly succeeded: {res.stdout}")
-        self.assertEqual(res.stdout.strip(), "", f"{label} wrote unexpected stdout: {res.stdout}")
+        self.assertEqual(res.stdout, "", f"{label} wrote unexpected stdout: {res.stdout!r}")
         self.assertIn(expected_err, res.stderr, f"{label} stderr={res.stderr!r}")
 
     def test_release_161_and_140_workspace_plans_all_five_jobs(self):
@@ -124,17 +124,21 @@ class DynamoPlanTests(unittest.TestCase):
             self.assertIsNone(plan.normalize_shared(raw))
             self.assertEqual([j["id"] for j in jobs], EXPECTED_BASE_JOBS)
 
-            # With glob exclude: lib/rcommu-* excluded -> 4 jobs.
-            (root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = ["lib/*"]\nexclude = ["lib/rcommu-*"]\n',
-                encoding="utf-8",
-            )
-            glob_excluded = self.run_plan(root)
-            self.assertEqual(glob_excluded.returncode, 0, glob_excluded.stderr)
-            raw = json.loads(glob_excluded.stdout)
-            jobs, _ = plan.normalize(raw)
-            self.assertIsNone(plan.normalize_shared(raw))
-            self.assertEqual([j["id"] for j in jobs], EXPECTED_BASE_JOBS)
+            # Cargo 1.96.1 never glob-expands [workspace].exclude: literal wildcard
+            # entries do not match lib/rcommu-lite (still 5 jobs) and invalid-glob
+            # syntax like lib/**foo is accepted as a literal path (rc==0).
+            for exclude_pat in ("lib/rcommu-*", "lib/**foo"):
+                with self.subTest(exclude_literal=exclude_pat):
+                    (root / "Cargo.toml").write_text(
+                        f'[workspace]\nmembers = ["lib/*"]\nexclude = ["{exclude_pat}"]\n',
+                        encoding="utf-8",
+                    )
+                    literal_res = self.run_plan(root)
+                    self.assertEqual(literal_res.returncode, 0, literal_res.stderr)
+                    raw = json.loads(literal_res.stdout)
+                    jobs, _ = plan.normalize(raw)
+                    self.assertIsNone(plan.normalize_shared(raw))
+                    self.assertEqual([j["id"] for j in jobs], ["rcommu", *EXPECTED_BASE_JOBS])
 
         # Parent-directory exclude suppresses nested glob members.
         with tempfile.TemporaryDirectory() as tmp:
@@ -312,7 +316,7 @@ class DynamoPlanTests(unittest.TestCase):
             ),
             (
                 "invalid_glob_pattern",
-                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical"]\nexclude = ["lib/**foo"]\n',
+                '[workspace]\nmembers = ["lib/kvbm-host", "lib/kvbm-logical", "lib/**foo"]\n',
                 [("lib/kvbm-host", "kvbm-host"), ("lib/kvbm-logical", "kvbm-logical")],
                 "dynamo plan: invalid workspace pattern",
             ),
@@ -427,6 +431,7 @@ class DynamoPlanTests(unittest.TestCase):
                     timeout=10,
                 )
                 self.assertEqual(res.returncode, 2)
+                self.assertEqual(res.stdout, "")
                 self.assertIn(expected, res.stderr)
 
 
