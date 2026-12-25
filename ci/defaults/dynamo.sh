@@ -3,19 +3,62 @@
 # .github/ci/public-unit.sh: the pure-CPU KVBM shared-host lifecycle checks
 # (port of kvbm-shared-pool-lifecycle.yml), split into independent cargo/
 # maturin jobs. rust-toolchain.toml in the checkout selects the toolchain.
+# `rcommu` is planned only when `rcommu-lite` is a Cargo workspace member
+# (from release/1.8.0 onward it lives in goodput-infer-ext / ext-unit).
 set -euo pipefail
 
 case "$1" in
   plan)
-    cat <<'JSON'
-{"version": 1, "report": false, "jobs": [
-  {"id": "rcommu", "timeout": 20, "rust_cache": true},
-  {"id": "kvbm-lib", "timeout": 25, "rust_cache": true},
-  {"id": "kvbm-ipc", "timeout": 25, "rust_cache": true},
-  {"id": "kvbm-logical", "timeout": 25, "rust_cache": true},
-  {"id": "python", "timeout": 25, "rust_cache": true, "python": "3.12"}
-]}
-JSON
+    /usr/bin/python3 -I - <<'PY'
+import json, pathlib, sys, tomllib
+
+root = pathlib.Path.cwd().resolve()
+
+def load_toml(path):
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        sys.exit(f"dynamo plan: failed to load {path}: {exc}")
+
+ws = load_toml(root / "Cargo.toml").get("workspace")
+raw_members = ws.get("members") if isinstance(ws, dict) else None
+raw_exclude = ws.get("exclude", []) if isinstance(ws, dict) else None
+if not isinstance(raw_members, list) or not raw_members or not all(isinstance(p, str) and p for p in raw_members):
+    sys.exit("dynamo plan: Cargo.toml missing non-empty [workspace].members")
+if not isinstance(raw_exclude, list) or not all(isinstance(p, str) and p for p in raw_exclude):
+    sys.exit("dynamo plan: Cargo.toml has invalid [workspace].exclude")
+
+def expand(patterns):
+    out = []
+    for pat in patterns:
+        if pathlib.Path(pat).is_absolute():
+            sys.exit(f"dynamo plan: absolute workspace path not allowed: {pat!r}")
+        out.extend(sorted(root.glob(pat)) if any(c in pat for c in "*?[") else [root / pat])
+    return [p.resolve() for p in out]
+
+excluded = set(expand(raw_exclude))
+members = set()
+for member_dir in expand(raw_members):
+    crate_toml = member_dir / "Cargo.toml"
+    if any(member_dir == ex or ex in member_dir.parents for ex in excluded) or not (member_dir.is_dir() and crate_toml.is_file()):
+        continue
+    pkg = load_toml(crate_toml).get("package")
+    if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"]:
+        members.add(pkg["name"])
+
+missing = [crate for crate in ("kvbm-host", "kvbm-logical") if crate not in members]
+if missing:
+    sys.exit(f"dynamo plan: workspace missing required crates: {', '.join(missing)}")
+
+jobs = [{"id": "rcommu", "timeout": 20, "rust_cache": True}] if "rcommu-lite" in members else []
+jobs.extend([
+    {"id": "kvbm-lib", "timeout": 25, "rust_cache": True},
+    {"id": "kvbm-ipc", "timeout": 25, "rust_cache": True},
+    {"id": "kvbm-logical", "timeout": 25, "rust_cache": True},
+    {"id": "python", "timeout": 25, "rust_cache": True, "python": "3.12"},
+])
+print(json.dumps({"version": 1, "report": False, "jobs": jobs}))
+PY
     ;;
   setup)
     sudo apt-get update -qq && sudo apt-get install -y -qq libclang-dev
